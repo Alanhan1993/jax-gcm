@@ -1528,6 +1528,7 @@ class RRTMGPRadiation(PhysicsTerm):
         compute_cre: bool = True,
         aerosol_free_interval: int | None = None,
         use_host_effective_radii: bool = False,
+        mask_gradient_in_cloud: bool = True,
         *,
         params_are_defaults: bool = False,
         lw_solver: str = "two_stream",
@@ -1687,6 +1688,10 @@ class RRTMGPRadiation(PhysicsTerm):
         self._base_seed = int(base_seed)
         self._compute_cre = bool(compute_cre)
         self._use_host_effective_radii = bool(use_host_effective_radii)
+        # 2026-11-11 (ResCu C line parity with the pre-v3.1 tree): False passes cloud_fraction_raw=None to the radii and the
+        # solve, i.e. the plain in_cloud_condensate (pre-#973 forward); True = upstream's mask-gradient surrogate, which changes
+        # the FORWARD in-cloud water in configurations whose raw and condensate-masked covers differ (Sundqvist override): -3 W/m2 TOA SW.
+        self._mask_gradient_in_cloud = bool(mask_gradient_in_cloud)
         if lw_solver not in LW_SOLVERS:
             raise ValueError(
                 f"lw_solver must be one of {LW_SOLVERS}, got {lw_solver!r}.")
@@ -1941,7 +1946,7 @@ class RRTMGPRadiation(PhysicsTerm):
         # the mask's derivative only (#973) -- the SAME diagnosed cover
         # ``radiation_cloud_fields`` itself reads to build the masked
         # ``cloud_fraction`` above.
-        cloud_fraction_raw = diagnostics["clouds"].cloud_fraction
+        cloud_fraction_raw = diagnostics["clouds"].cloud_fraction if self._mask_gradient_in_cloud else None
         # Droplet and crystal effective radii from THIS step's state, formed
         # the way ECHAM's radiation forms them inside its own call
         # (mo_cloud_optics.f90::cloud_optics); see radiation_effective_radii
@@ -2041,7 +2046,7 @@ class RRTMGPRadiation(PhysicsTerm):
             cloud_water=lev_to_col(cloud_water),
             cloud_ice=lev_to_col(cloud_ice),
             cloud_fraction=lev_to_col(cloud_fraction),
-            cloud_fraction_raw=lev_to_col(cloud_fraction_raw),
+            cloud_fraction_raw=lev_to_col(cloud_fraction_raw) if cloud_fraction_raw is not None else None,
             surface_temperature=surface_temperature_col,
             surface_albedo_vis=surface_albedo_vis_col,
             surface_albedo_nir=surface_albedo_nir_col,
