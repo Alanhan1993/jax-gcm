@@ -371,6 +371,7 @@ def build_physics(cfg: DictConfig, coords=None):
         terms=terms,
         checkpoint_terms=physics_cfg.get("checkpoint_terms", True),
         vectorize_columns=physics_cfg.get("vectorize_columns", False),
+        stop_gradient_terms=tuple(physics_cfg.get("stop_gradient_terms", None) or ()),
     )
     return physics
 

@@ -110,6 +110,7 @@ class ComposablePhysics(nnx.Module, Physics):
         vectorize_columns: bool = False,
         dt_seconds: float = 1800.0,
         band_config: RadiationBandConfig | None = None,
+        stop_gradient_terms: tuple[str, ...] = (),
         *,
         _band_config_explicit: bool | None = None,
         _owned: bool = False,
@@ -274,6 +275,10 @@ class ComposablePhysics(nnx.Module, Physics):
                 output_key_map.setdefault(src, dst)
         self._output_key_map = output_key_map
         self.checkpoint_terms = checkpoint_terms
+        # 2026-09-24 (online training): term names whose outputs are wrapped in
+        # jax.lax.stop_gradient (e.g. rrtmgp_radiation), so the reverse pass does not
+        # traverse them; the forward is unchanged.
+        self.stop_gradient_terms = tuple(stop_gradient_terms or ())
         self.vectorize_columns = vectorize_columns
         self.dt_seconds = float(dt_seconds)
         # `None` means "not yet resolved" -- `_finalize` (called from
@@ -876,9 +881,47 @@ class ComposablePhysics(nnx.Module, Physics):
             # Tag the term's instructions so a profiler trace can be attributed
             # back to it; see jcm.profiling.
             call_fn = profiling.scoped(call_fn, term.name)
-            tend, diagnostics = call_fn(
-                vectorized_state, diagnostics, forcing, terrain,
-            )
+            if term.name in self.stop_gradient_terms:
+                # Cut the tangents on BOTH sides of THIS TERM ONLY: no
+                # linearisation of its internals (radiation's residuals are
+                # what blew the reverse pass up) and no cotangent back into the
+                # state through it. The diagnostics dict is PASSED THROUGH the
+                # term (it returns ``{**diagnostics, own keys}``), so only the
+                # entries the term itself produced are detached; every entry it
+                # merely forwarded keeps the ORIGINAL, differentiable value
+                # (2026-09-28: the previous version detached the whole dict,
+                # which zeroed the precipitation gradient read from the ResCu
+                # carry downstream of radiation).
+                sg = jax.lax.stop_gradient
+                diag_in_sg = jax.tree_util.tree_map(sg, diagnostics)
+                tend, diag_out = call_fn(
+                    jax.tree_util.tree_map(sg, vectorized_state), diag_in_sg, forcing, terrain,
+                )
+                tend = jax.tree_util.tree_map(sg, tend)
+                # Under jax.checkpoint every output is a fresh tracer, so
+                # forwarded entries cannot be recognised by identity. Use a
+                # straight-through form instead: for a key that was already in
+                # the incoming dict, value = out + (in - sg(in)), which is
+                # bitwise ``out`` in the forward pass and carries the incoming
+                # entry's gradient (identity), i.e. the term's own Jacobian on
+                # that entry is dropped, exactly what detaching means. Keys the
+                # term created are detached outright.
+                merged = {}
+                for k, v in diag_out.items():
+                    if k in diagnostics:
+                        try:
+                            merged[k] = jax.tree_util.tree_map(
+                                lambda o, i: o + (i - sg(i)) if (hasattr(o, "dtype") and jnp.issubdtype(o.dtype, jnp.floating)) else o,
+                                v, diagnostics[k])
+                        except (ValueError, TypeError):
+                            merged[k] = jax.tree_util.tree_map(sg, v)   # structure changed: detach
+                    else:
+                        merged[k] = jax.tree_util.tree_map(sg, v)
+                diagnostics = merged
+            else:
+                tend, diagnostics = call_fn(
+                    vectorized_state, diagnostics, forcing, terrain,
+                )
             acc = _accumulate(acc, tend)
 
         # Publish the step-start humidity and this step's total physics
@@ -1474,6 +1517,7 @@ class ComposablePhysics(nnx.Module, Physics):
             # the constructor would otherwise clone it a second, redundant
             # time).
             _owned=True,
+            stop_gradient_terms=self.stop_gradient_terms,
             **settings_kwargs,
         )
 
@@ -1576,6 +1620,7 @@ class ComposablePhysics(nnx.Module, Physics):
             # the handover's own target would simply be cloned again, but
             # wasteful).
             _owned=True,
+            stop_gradient_terms=self.stop_gradient_terms,
         )
 
     def remove(self, category: str) -> ComposablePhysics:
@@ -1610,6 +1655,7 @@ class ComposablePhysics(nnx.Module, Physics):
             # constructor would otherwise clone it a second, redundant
             # time).
             _owned=True,
+            stop_gradient_terms=self.stop_gradient_terms,
         )
 
     # ------------------------------------------------------------------
