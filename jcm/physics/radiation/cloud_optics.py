@@ -986,6 +986,7 @@ def radiation_effective_radii(
     *,
     temperature=None,
     number_tracers=None,
+    max_in_cloud_condensate=1.0e-2,
     cloud_fraction_raw: jnp.ndarray | None = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Effective radii (um, shaped like the state) the ECHAM radiation uses this step.
@@ -1054,6 +1055,9 @@ def radiation_effective_radii(
         air_density = pressure / (c.rd * temperature)
     cw_in, ci_in = _in_cloud_condensate_pair(
         cloud_water, cloud_ice, cloud_fraction, cld_frac_min, cloud_fraction_raw)
+    # rescu C line (2026-10-30): the in-cloud condensate cap, applied after the dispatch so the mask-gradient variant keeps its derivative
+    cw_in = jnp.minimum(cw_in, max_in_cloud_condensate)
+    ci_in = jnp.minimum(ci_in, max_in_cloud_condensate)
     prognostic = "qnc" in state.tracers and "qni" in state.tracers
     continental = per_column(continental_columns(terrain, forcing),
                              temperature.shape[1:])

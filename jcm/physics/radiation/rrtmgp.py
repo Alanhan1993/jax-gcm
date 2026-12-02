@@ -863,26 +863,22 @@ def radiation_scheme_rrtmgp(
     # in-cloud water, so genuine clouds are untouched and only the pathological
     # inflation is clipped. It is a one-sided guard, NOT an inhomogeneity
     # scaling -- measured on T63L47 it binds in ~0.003% of cloudy cells (#678).
-    # ``_with_mask_gradient``: forward value identical to the plain
-    # ``in_cloud_condensate``/``effective_cloud_fraction`` (ECHAM's exact
-    # condensate mask); derivative is the one-sided "if a trace of
-    # condensate appeared it would radiate at the RAW diagnosed cover"
-    # sensitivity, using ``cloud_fraction_raw`` (#973). ``cloud_fraction_raw
-    # is None`` is a Python-level (trace-time) choice between the two
-    # function pairs, not a value substitution -- see the argument's
-    # docstring for why a substitution would be wrong.
+    # ``_with_mask_gradient`` (#973): forward value identical to the plain in_cloud_condensate; derivative one-sided at the
+    # mask using ``cloud_fraction_raw``. rescu C line: the in-cloud condensate cap (parameters.max_in_cloud_condensate) applies in both branches.
     if cloud_fraction_raw is None:
         cloud_water_in_cloud = in_cloud_condensate(
-            cloud_water, cloud_fraction, eps=parameters.cld_frac_min)
+            cloud_water, cloud_fraction, eps=parameters.cld_frac_min,
+            cap=parameters.max_in_cloud_condensate)
         cloud_ice_in_cloud = in_cloud_condensate(
-            cloud_ice, cloud_fraction, eps=parameters.cld_frac_min)
+            cloud_ice, cloud_fraction, eps=parameters.cld_frac_min,
+            cap=parameters.max_in_cloud_condensate)
     else:
-        cloud_water_in_cloud = in_cloud_condensate_with_mask_gradient(
+        cloud_water_in_cloud = jnp.minimum(in_cloud_condensate_with_mask_gradient(
             cloud_water, cloud_fraction, cloud_fraction_raw,
-            eps=parameters.cld_frac_min)
-        cloud_ice_in_cloud = in_cloud_condensate_with_mask_gradient(
+            eps=parameters.cld_frac_min), parameters.max_in_cloud_condensate)
+        cloud_ice_in_cloud = jnp.minimum(in_cloud_condensate_with_mask_gradient(
             cloud_ice, cloud_fraction, cloud_fraction_raw,
-            eps=parameters.cld_frac_min)
+            eps=parameters.cld_frac_min), parameters.max_in_cloud_condensate)
 
     # The clear-cell threshold ``in_cloud_path`` uses to zero the condensate
     # (cf <= 2*cld_frac_min) must also gate the McICA sampler and the cover
@@ -1966,6 +1962,7 @@ class RRTMGPRadiation(PhysicsTerm):
                 state, diagnostics, forcing, terrain,
                 cloud_water, cloud_ice, cloud_fraction, params.cld_frac_min,
                 cloud_fraction_raw=cloud_fraction_raw,
+                max_in_cloud_condensate=params.max_in_cloud_condensate,
             )
 
         # Greenhouse-gas sourcing (all converted ppmv -> mole fraction here):

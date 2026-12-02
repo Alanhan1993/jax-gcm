@@ -121,6 +121,9 @@ class RadiationParameters:
     emulator_weights: Optional[object] = None  # EmulatorWeights pytree
     sw_scaling: Optional[object] = None        # InputScaling for SW network
     lw_scaling: Optional[object] = None        # InputScaling for LW network
+    # 2026-10-30: cap of the in-cloud condensate (kg/kg) the radiation sees (``mcica.in_cloud_condensate``); 1e-2 is the
+    # historical NaN guard. Runs with an NN cloud fraction may set it lower: a small cover inflates grid-mean / cf.
+    max_in_cloud_condensate: float = 1.0e-2
 
     # The truncation :meth:`default` built the cloud-optics inhomogeneity
     # factors for (``None`` for a non-spectral grid or for a struct built
@@ -147,7 +150,7 @@ class RadiationParameters:
                  cloud_inhomogeneity_liquid_shallow=None,
                  cloud_inhomogeneity_ice=None,
                  emulator_weights=None, sw_scaling=None,
-                 lw_scaling=None) -> 'RadiationParameters':
+                 lw_scaling=None, max_in_cloud_condensate=1.0e-2) -> 'RadiationParameters':
         """Return default radiation parameters.
 
         Args:
@@ -192,6 +195,7 @@ class RadiationParameters:
             emulator_weights=emulator_weights,
             sw_scaling=sw_scaling,
             lw_scaling=lw_scaling,
+            max_in_cloud_condensate=jnp.asarray(max_in_cloud_condensate),
             defaults_truncation=truncation,
         )
 

@@ -148,8 +148,12 @@ def in_cloud_condensate(
     grid_mean: jnp.ndarray,
     cloud_fraction: jnp.ndarray,
     eps: float = 1.0e-3,
+    cap: float = _MAX_IN_CLOUD_CONDENSATE,
 ) -> jnp.ndarray:
     """In-cloud condensate the radiation sees: :func:`in_cloud_path` plus the NaN cap.
+
+    2026-10-30: ``cap`` (kg/kg) is ``RadiationParameters.max_in_cloud_condensate``; the default keeps the NaN guard. A
+    tighter cap bounds the in-cloud water that a small NN cloud fraction would inflate (grid-mean / cf), and its gradient.
 
     The one definition shared by the RRTMGP solve (its cloud paths) and the
     effective radii (``cloud_optics.radiation_effective_radii``), so the
@@ -158,7 +162,7 @@ def in_cloud_condensate(
     """
     return jnp.minimum(
         in_cloud_path(grid_mean, cloud_fraction, eps=eps),
-        _MAX_IN_CLOUD_CONDENSATE,
+        cap,
     )
 
 
