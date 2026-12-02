@@ -531,6 +531,9 @@ def maybe_add_nudging(physics, cfg: DictConfig, coords):
         inv_tau_temperature=(jnp.asarray(inv_tau)
                              if nudging_cfg.get("nudge_temperature", False)
                              else jnp.zeros(nlev)),
+        inv_tau_humidity=(jnp.asarray(inv_tau)
+                          if nudging_cfg.get("nudge_humidity", False)
+                          else jnp.zeros(nlev)),
     )
     return with_nudging(physics, config)
 
@@ -556,6 +559,7 @@ def _maybe_attach_nudging_target(forcing, cfg: DictConfig, model):
     days = _configured_total_days(cfg, model.start_time)
     window = (str(start - _dt.timedelta(days=1)),
               str(start + _dt.timedelta(days=int(days) + 2)))
+    variables = ("u", "v", "T", "q") if nudging_cfg.get("nudge_humidity", False) else ("u", "v", "T")
     # Built and held in host memory: a year of 6-hourly T63 L47 targets is
     # ~15 GB, and a chunked run moves only each chunk's window to the device
     # (jcm.nudging.window_target).
@@ -565,7 +569,9 @@ def _maybe_attach_nudging_target(forcing, cfg: DictConfig, model):
         on_host = contextlib.nullcontext()
     with on_host:
         target = era5.nudging_target(
-            model.coords, *window, freq=str(nudging_cfg.get("freq", "6h")))
+            model.coords, *window, freq=str(nudging_cfg.get("freq", "6h")),
+            variables=variables,
+            interpolate=bool(nudging_cfg.get("interpolate", False)))
     target = jax.device_get(target)
     forcing = _ensure_parent_forcing(forcing, model.coords)
     provenance.record_fact(
@@ -671,11 +677,13 @@ def build_diffusion(cfg: DictConfig) -> DiffusionFilter:
         base = DiffusionFilter.echam_t63_l47()
     elif kind == "echam_t85_l47":
         base = DiffusionFilter.echam_t85_l47()
+    elif kind == "echam_t63_l38":
+        base = DiffusionFilter.echam_t63_l38()
     else:
         raise ValueError(
             f"Unknown diffusion.kind={kind!r}; expected one of "
             "'auto', 'default', 'echam_lmidatm', 'echam_t63_l47', "
-            "'echam_t85_l47'."
+            "'echam_t85_l47', 'echam_t63_l38'."
         )
 
     # null keeps the profile's own choice (False for the ECHAM lmidatm
@@ -1130,6 +1138,8 @@ def build_model(cfg: DictConfig) -> Model:
         # null -> the dycore default (log_pressure on hybrid grids, sigma on
         # sigma grids).
         "vertical_coordinate": dycore_cfg.get("sl_vertical_coordinate", None),
+        # the legacy top-level ``+sl_humidity_mass_fixer`` (rescu-sso, 2026-09-20) still wins when given.
+        "humidity_mass_fixer": bool(cfg.get("sl_humidity_mass_fixer", dycore_cfg.get("humidity_mass_fixer", True))),
         "humidity_mass_fixer": bool(dycore_cfg.get("humidity_mass_fixer", True)),
         "local_mass_fixer": bool(dycore_cfg.get("local_mass_fixer", True)),
     }
@@ -1150,6 +1160,7 @@ def build_model(cfg: DictConfig) -> Model:
         physics=physics,
         time_step=time_step,
         start_time=_resolve_start_time(cfg),
+        physics_after_dynamics=bool(cfg.run.get("physics_after_dynamics", False)),   # 2026-11-10 CAM order test
         observers=observers,
     )
 
@@ -1232,7 +1243,8 @@ def _build_pyses_model(cfg: DictConfig) -> Model:
             configured_time_step,
         )
     return Model(dycore=dycore, physics=physics,
-                 start_time=_resolve_start_time(cfg), observers=observers)
+                 start_time=_resolve_start_time(cfg), observers=observers,
+                 physics_after_dynamics=bool(cfg.run.get("physics_after_dynamics", False)))
 
 
 def _pyses_default_bc(filename: str) -> str:

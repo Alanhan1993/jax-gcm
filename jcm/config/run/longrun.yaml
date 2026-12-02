@@ -31,6 +31,9 @@ log_level: INFO
 # lid temperature. ``timescale_h``/``enspodi`` stay null, i.e. ECHAM's
 # values (see run/default.yaml). The same configuration starts cold from the
 # dry JW profile (validated 60 days at T63L47 for the JAM and 1M members).
+#
+# (rescu-sso note) on a low-lid grid such as the CAM5 L30/L38 hybrids the top levels are
+# valid-radiation stratosphere: keep run.sponge.target_T_K=null and a shallower run.sponge.levels.
 sponge:
   levels: 1
 

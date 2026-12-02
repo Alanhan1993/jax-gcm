@@ -1,0 +1,14 @@
+# T63 / CAM5 30-level hybrid (a + b·P_s) grid. The vertical table is the
+# CAM5 (CESM1.1) standard L30 set (hyai*P0 / hybi, lid ~2.26 hPa) added to
+# ``jcm.physics.echam.echam_levels.get_echam_levels`` — the native grid of
+# NN parameterizations trained on CAM5/SPCAM columns (ResCu, NN-cloud), so
+# they can run without vertical regridding. Horizontal T63 matches the
+# packaged ECHAM T63 terrain/forcing boundary files.
+#
+# Note: diffusion.kind=auto has no ECHAM lmidatm profile for L30 and falls
+# back (with a warning) to the uniform SPEEDY del² profile; the CAM5 lid is
+# low and thick, so the L47 thin-top stability stack is not needed.
+vertical: hybrid
+layers: 30
+spectral_truncation: 63
+spmd_mesh: null

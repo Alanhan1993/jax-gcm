@@ -532,7 +532,7 @@ def summary() -> str:
     env = probe_environment()
     shas = ", ".join(
         f"{k}={v['sha'][:8]}{'+dirty' if v.get('dirty') else ''}"
-        for k, v in code.items() if "sha" in v)
+        for k, v in code.items() if v.get("sha"))
     ozone = _state["facts"].get("ozone_source", "?")
     return (f"{shas or 'no git trees'}; "
             f"x64={env.get('jax_enable_x64')}; "

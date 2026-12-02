@@ -24,6 +24,14 @@ pbl_levels: 2
 # ECHAM-style).
 nudge_temperature: false
 
+# Nudge specific humidity too (2026-09-20; needs the q variable in the
+# cached window — the cache key includes the variable list).
+nudge_humidity: false
+
+# Interpolate the target linearly between samples instead of stepping
+# (recommended with freq: 1d).
+interpolate: false
+
 # Levels with reference pressure below this are never nudged: the WB2
 # 13-level stores stop at 50 hPa and clamp above it — relaxing the
 # stratosphere toward clamped values would be wrong.

@@ -1,0 +1,67 @@
+# NN-RADIATION TEST (2026-09-23): as physics=rescu but RRTMGP replaced by the upstream NN radiation emulator.
+# ResCu + NN-cloud hybrid physics: the deployed HyCAM (SPCAM-trained)
+# convection/cloud emulators in place of ALL conventional moist physics,
+# inside the ECHAM-stack host on the CAM5 30-level grid.
+#
+# Per the HyCAM architecture, only radiation and the tphysac-analog
+# processes remain conventional: RRTMGP radiation, TTE-TKE vertical
+# diffusion (delivers the surface fluxes), ECHAM surface, and the two
+# gravity-wave terms. Tiedtke convection, Sundqvist cloud fraction and
+# the Lohmann/1M microphysics are all REMOVED — the super net supplies
+# dq/dT + condensate, the cloud net supplies cloud fraction, numbers and
+# snow for radiation. Aerosol is the prescribed MACv2-SP plumes only
+# (radiation optics; nothing interactive, and the 2M activation consumer
+# is gone with the microphysics).
+#
+# ORDER MATTERS: rescu_convection must run BEFORE radiation and vertical
+# diffusion, both to mirror CAM's tphysbc sequence and because its
+# divq_ls/divt_ls forcing inputs are anchored so that radiation/vdiff/
+# GWD heating of the elapsed interval is included (the SPCAM training
+# definition). It reads the previous step's radiation and vdiff surface
+# fluxes from the carry — the same one-step lag as CAM's cam_in fields.
+#
+# The net's native timestep is 1800 s: run with ``run.time_step=30``
+# (the L30 dt=30 twin validated stable for 5 years). Radiation interval
+# 3600 s mirrors HyCAM's hourly RRTMG cadence.
+#
+# Use it as::
+#
+#     python -m jcm.main physics=rescu grid=echam_t63_l30_hybrid \
+#         run.time_step=30 ...
+#
+# The weight/norm .npz files are the parity-checked exports of the
+# deployed HyCAM artifacts (see jcm_rescu/rescu_port/PORT_SPEC.md);
+# override the paths to swap models (e.g. DAgger fine-tuned variants).
+
+vectorize_columns: true
+checkpoint_terms: true
+
+terms:
+  moist_air_state:
+    _target_: jcm.physics.diagnostics.moist_air_state.MoistAirColumnState
+  echam_boundary_conditions:
+    _target_: jcm.physics.forcing.echam_boundary_conditions.EchamBoundaryConditions
+  macv2_sp_aerosol:
+    _target_: jcm.physics.aerosol.Macv2SpAerosol
+  simple_chemistry:
+    _target_: jcm.physics.chemistry.SimpleChemistry
+  rescu_convection:
+    _target_: jcm.physics.convection.rescu.term.ResCuConvection
+    super_weights: /pscratch/sd/h/hanyilun/jcm_rescu/rescu_port/weights/rescu_super_epoch099.npz
+    cloud_weights: /pscratch/sd/h/hanyilun/jcm_rescu/rescu_port/weights/nn_cloud.npz
+    norms: /pscratch/sd/h/hanyilun/jcm_rescu/rescu_port/weights/rescu_norms.npz
+  nn_emulator_radiation:
+    # 2026-09-23: upstream NN radiation emulator (bi-GRU, per-band aerosol optics, packaged 64-unit weights)
+    # in place of RRTMGP, reading the same-step ResCu/NN-cloud condensate like RRTMGP's nn_condensate path.
+    _target_: jcm.physics.radiation.nn_emulator_scheme.NNEmulatorRadiation
+    band_mode: per_band
+    weights_file: auto
+    nn_condensate: true
+  tte_tke_vertical_diffusion:
+    _target_: jcm.physics.vertical_diffusion.tte_tke.TteTkeVerticalDiffusion
+  echam_surface:
+    _target_: jcm.physics.surface.echam.surface_physics.EchamSurface
+  hines_gwd:
+    _target_: jcm.physics.gravity_waves.hines.HinesGwd
+  lott_miller_sso:
+    _target_: jcm.physics.gravity_waves.sso.LottMillerSso

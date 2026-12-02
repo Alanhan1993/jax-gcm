@@ -1,0 +1,17 @@
+# T63 / 38-level hybrid: the CAM5 (CESM1.1) L30 table with the L47
+# mesospheric extension on top (see ``get_echam_levels(38)``). The bottom
+# 30 layers are the CAM5 L30 set bit-exactly — the native grid of NN
+# parameterizations trained on CAM5/SPCAM columns (ResCu, NN-cloud), which
+# operate on those 30 layers only — while the top 8 layers reproduce L47's
+# pure-pressure column above the CAM5 lid (interfaces 0..1.5 hPa), giving
+# RRTMGP a full mesospheric column and restoring the lid regime the L47
+# longrun sponge stack is validated on (use run.sponge.levels=8 with the
+# absolute 250 K target confined to the extension; the NN's levels then
+# see only zonal-mean-preserving damping or none).
+#
+# diffusion.kind=auto still has no ECHAM lmidatm profile for 38 levels and
+# falls back (with a warning) to the uniform SPEEDY del² profile.
+vertical: hybrid
+layers: 38
+spectral_truncation: 63
+spmd_mesh: null

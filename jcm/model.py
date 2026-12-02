@@ -576,7 +576,8 @@ class Model:
                  terrain: TerrainData = None,
                  physics: Physics = None,
                  start_time: jdt.Datetime | str | None = None,
-                 observers=()) -> None:
+                 observers=(),
+                 physics_after_dynamics: bool = False) -> None:
         """Initialise the model.
 
         Args:
@@ -649,6 +650,10 @@ class Model:
             name="start_time")
 
         self.physics = physics if physics is not None else speedy_physics()
+        # 2026-11-10 (CAM order test): True = advance the dynamics first and call the physics on the advanced state (CAM's
+        # tphysbc-after-dynamics order); False (default) = the ECHAM order, physics on the start-of-step state, tendency added
+        # before the dynamics. Hydra: +run.physics_after_dynamics=true (runners.build_model).
+        self.physics_after_dynamics = bool(physics_after_dynamics)
         time_step = self._resolve_time_step_minutes(time_step, dycore, coords)
         self.dt_si = (time_step * units.minute).to(units.second)
         dt_seconds = float(self.dt_si.m)
@@ -1142,11 +1147,15 @@ class Model:
 
         def step(state, physics_state, date):
             forcing_now = forcing.select(date)
+            state_in = state
+            if self.physics_after_dynamics:          # 2026-11-10 CAM order: dynamics first, the physics sees the advanced state
+                with profiling.scope(profiling.DYNAMICS):
+                    state_in = self.dycore.step(state, None)
             # The scopes opened here and in ComposablePhysics's term loop label
             # this step's HLO, so that a profiler trace can be split into
             # dynamics / bridge / per-term cost. See jcm.profiling.
             with profiling.scope(profiling.BRIDGE_TO_PHYSICS):
-                physics_state_grid = self.dycore.to_physics_state(state)
+                physics_state_grid = self.dycore.to_physics_state(state_in)
                 if self._dycore_field_names:
                     # Dycore-supplied diagnostic fields (frontogenesis, ...):
                     # re-injected every step under a plumbing key that
@@ -1154,7 +1163,7 @@ class Model:
                     # carry's pytree structure is unaffected (the codex-P1
                     # lesson from the observers work: anything that rides the
                     # carry must exist in the construction-time template).
-                    extra = self.dycore.physics_fields(state,
+                    extra = self.dycore.physics_fields(state_in,
                                                        physics_state_grid)
                     physics_state = {**physics_state,
                                      "_dycore_fields": extra}
@@ -1221,7 +1230,7 @@ class Model:
                         self.physics, new_physics_state, physics_state_grid,
                         physics_tendency, self.dt_si.m,
                         after_physics_state_fn=partial(
-                            self.dycore.after_physics_state, state),
+                            self.dycore.after_physics_state, state_in),
                     )
                     if axis is not None and POST_PHYSICS_STATE_KEY in new_physics_state:
                         # Recorded outside the auto-sharded physics region:
@@ -1233,8 +1242,11 @@ class Model:
                                 new_physics_state[POST_PHYSICS_STATE_KEY],
                                 physics_state_grid.temperature.shape[-1], axis),
                         }
-            with profiling.scope(profiling.DYNAMICS):
-                state_next = self.dycore.step(state, physics_tendency)
+            if self.physics_after_dynamics:          # 2026-11-10 CAM order: forward-Euler add of the physics tendency AFTER the dynamics
+                state_next = self.dycore._apply_physics_tendency(state_in, physics_tendency)
+            else:
+                with profiling.scope(profiling.DYNAMICS):
+                    state_next = self.dycore.step(state, physics_tendency)
             return state_next, new_physics_state
 
         return step

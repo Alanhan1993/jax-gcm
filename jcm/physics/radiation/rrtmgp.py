@@ -1527,6 +1527,7 @@ class RRTMGPRadiation(PhysicsTerm):
         base_seed: int = 0,
         compute_cre: bool = True,
         aerosol_free_interval: int | None = None,
+        nn_condensate: bool = False,
         use_host_effective_radii: bool = False,
         mask_gradient_in_cloud: bool = True,
         *,
@@ -1544,6 +1545,20 @@ class RRTMGPRadiation(PhysicsTerm):
                 with ``model_step`` and the per-column index, so the
                 same ``base_seed`` always produces the same stochastic
                 sub-columns for a given run — bit-exact reruns.
+            compute_cre: if True (default), do an extra clear-sky
+                RRTMGP call per radiation step and populate
+                ``toa_{sw,lw}_up_clear`` for the cloud radiative
+                effect diagnostic. Set False for the 1× McICA-only
+                cost when CRE isn't needed.
+            nn_condensate: read the radiative cloud condensate from the
+                SAME-STEP ``diagnostics["clouds"]`` CloudData (kg/kg,
+                the same numeric convention as the tracers) instead
+                of the pre-cloud-step state tracers. For NN cloud
+                schemes (ResCu) whose term runs upstream of radiation
+                and publishes the condensate radiation must see this
+                step — the jcm equivalent of HyCAM's same-step
+                CLDLIQ/CLDICE overwrite. Default False keeps the ECHAM
+                xlm1/xim1 (tracer) convention untouched.
             compute_cre: if True (default), also take the clear-sky
                 fluxes from the RRTMGP solve (the library solves them inside
                 the all-sky g-point loop, on the shared gas optics) and
@@ -1687,6 +1702,10 @@ class RRTMGPRadiation(PhysicsTerm):
         # without an extra pytree leaf.
         self._base_seed = int(base_seed)
         self._compute_cre = bool(compute_cre)
+        self._nn_condensate = bool(nn_condensate)
+        # AeroCom *noa fluxes (jax-gcm#583): a SECOND full radiation solve
+        # per compute step with the aerosol optics zeroed. Radiation
+        # dominates the step, so this is opt-in only.
         self._use_host_effective_radii = bool(use_host_effective_radii)
         # 2026-11-11 (ResCu C line parity with the pre-v3.1 tree): False passes cloud_fraction_raw=None to the radii and the
         # solve, i.e. the plain in_cloud_condensate (pre-#973 forward); True = upstream's mask-gradient surrogate, which changes
@@ -1942,6 +1961,14 @@ class RRTMGPRadiation(PhysicsTerm):
         cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
             state, diagnostics,
         )
+        if self._nn_condensate:
+            # Same-step NN condensate from the clouds diagnostic (see
+            # __init__). CloudData.qc/qi and the tracers this path
+            # normally reads share the same numeric convention (kg/kg),
+            # so the values pass straight through.
+            clouds_nn = diagnostics["clouds"]
+            cloud_water = jnp.reshape(clouds_nn.qc, (nlev, ncols))
+            cloud_ice = jnp.reshape(clouds_nn.qi, (nlev, ncols))
         # The cover BEFORE ``radiation_cloud_fields``'s condensate mask, for
         # the mask's derivative only (#973) -- the SAME diagnosed cover
         # ``radiation_cloud_fields`` itself reads to build the masked

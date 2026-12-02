@@ -203,13 +203,14 @@ def prepare_vertical_diffusion_state(
     )
 
 
-@functools.partial(jax.jit, static_argnames=("couple_surface",))
+@functools.partial(jax.jit, static_argnames=("couple_surface", "momentum_only"))
 def vertical_diffusion_column(
     state: VDiffState,
     params: VDiffParameters,
     dt: float,
     couple_surface: bool = True,
     land: LandBalanceInputs = None,
+    momentum_only: bool = False,
 ) -> Tuple[VDiffTendencies, VDiffDiagnostics]:
     """Compute vertical diffusion for a single column.
 
@@ -400,6 +401,10 @@ def vertical_diffusion_column(
             sublimation_fraction=sub,
             land=land,
         )
+        if momentum_only:
+            # 2026-09-24 (rescu-sso): interactive drag only; heat and moisture get
+            # the zero-flux bottom (their fluxes come from PrescribedSurfaceFlux).
+            surface_tiles = None
     else:
         surface_momentum = None
         surface_tiles = None
@@ -606,7 +611,7 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
     (``z0 = cchar·u*²/g``, jax-gcm#1118, from the PREVIOUS step's water-tile
     friction velocity — see the comment at the ``roughness`` assignment
     below), and its HEAT roughness is then the ECHAM kB⁻¹ relationship
-    ``exp(2 - 86 z0^0.375)`` of that same (now wind-dependent) value; ice and
+    ``exp(2 - 86.276 z0^0.375)`` of that same (now wind-dependent) value; ice and
     land stay fixed constants, matching ECHAM's own ``update_z0_ice``/land
     treatment.
 
@@ -742,8 +747,12 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
 
     def __init__(self, params: VDiffParameters | None = None,
                  couple_surface: bool = True,
-                 land_params: JsbachLandParameters | None = None):
+                 land_params: JsbachLandParameters | None = None,
+                 prescribed_tphysac: str | None = None,
+                 prescribed_tphysac_mode: str = "flux",
+                 couple_surface_momentum_only: bool = False):
         """Hold the scheme-native :class:`VDiffParameters`.
+
 
         Args:
             params: Scheme parameters (defaults to ECHAM values).
@@ -762,13 +771,55 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
                 fluxes explicitly instead (the exact replacement seam: the
                 solve's surface coupling is OFF, so no double counting).
 
+        ``prescribed_tphysac`` (EXPERIMENT 2026-09-19): path of the SPCAM training
+        fields; when set, this term's heat/moisture tendencies and its published
+        surface heat fluxes are overwritten per ``prescribed_tphysac_mode``
+        (jcm.physics.forcing.prescribed_tphysac); momentum/TKE diffusion,
+        exchange coefficients and stresses stay live.
         """
         params = params or VDiffParameters.default()
         params.validate()
         self.params = nnx.Param(params)
         self.couple_surface = couple_surface
+        # 2026-09-24: with couple_surface=True, couple ONLY momentum (host drag
+        # on the model winds); heat/moisture fluxes then come from the
+        # PrescribedSurfaceFlux term (momentum=false there).
+        self.couple_surface_momentum_only = bool(couple_surface_momentum_only)
         self.land_params = nnx.Param(land_params or JsbachLandParameters.default())
         jsbach_land.check_land_temperature_mode(self.land_params.get_value())
+        self._prescribed_tphysac = prescribed_tphysac   # the loaded fields become self._presc (nnx.Variable) in cache_coords
+        # "flux": keep this term's T/q diffusion, correct the bottom layer so
+        #         the column's surface heat/moisture input equals FLUXT/FLUXQ.
+        # "deposit" (user 2026-09-19): REPLACE the T/q diffusion tendencies by
+        #         stend_ac/cp and qtend_ac themselves, i.e. the SPCAM setup
+        #         where the host does not diffuse T/q (the CRM, here the NN,
+        #         does the mixing) and only deposits the surface fluxes into
+        #         the lowest layer. Momentum/TKE diffusion stays live.
+        # "deposit_own" (user 2026-09-19 late: "the deposit equals the
+        #         prescribed stend/qtend, so we can also derive them from
+        #         SHF and LHF"): NO prescribed file. The host's T/q diffusion
+        #         is switched off and its OWN interactive surface fluxes are
+        #         deposited into the lowest layer, SHF*g/(cp*dp) and
+        #         FLUXQ*g/dp, which is what stend_ac/qtend_ac are in the
+        #         SPCAM training data (q exact to 0.4 % rms; T carries an
+        #         extra +1.4 W/m2 mean dissipative heating we do not add).
+        # "deposit_flux" (user 2026-09-20: "SPCAM shf, lhf and ps, but the
+        #         deposit way of getting stend and qtend"): T/q diffusion OFF,
+        #         bottom-layer deposit DERIVED from the PRESCRIBED fluxes,
+        #         SHF*g/(cp*dp) and FLUXQ*g/dp (works with any prescribed
+        #         file kind, incl. the annual daily cycle).
+        if prescribed_tphysac_mode not in ("flux", "deposit", "deposit_own", "deposit_flux", "interior_off"):
+            raise ValueError(f"unknown prescribed_tphysac_mode {prescribed_tphysac_mode!r}")
+        if prescribed_tphysac_mode == "deposit_own" and prescribed_tphysac:
+            raise ValueError("prescribed_tphysac_mode='deposit_own' takes no prescribed_tphysac file")
+        self._presc_mode = prescribed_tphysac_mode
+
+    def cache_coords(self, coords) -> None:
+        super().cache_coords(coords)
+        if self._prescribed_tphysac:
+            from jcm.physics.forcing.prescribed_tphysac import PrescribedTphysac
+            self._presc = nnx.Variable(PrescribedTphysac(self._prescribed_tphysac).columns(
+                coords, int(coords.nodal_shape[0])))
 
     def consumed_forcing_fields(self) -> tuple[str, ...]:
         """Declare the forcing fields this term reads, so a supplied one is never ignored.
@@ -984,12 +1035,12 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         ], axis=1)
 
         # Ocean heat roughness via the ECHAM kB⁻¹ relationship
-        # z0h = z0m·exp(2 − 86·z0m^0.375) (mo_surface_ocean). With z0m = 1e-4 m
+        # z0h = z0m·exp(2 − 86.276·z0m^0.375) (precalc_ocean). With z0m = 1e-4 m
         # this gives z0h ≈ 4.9e-5 m, just below the momentum roughness. The
         # ``z0m·`` prefactor is essential: the bare ``exp(2 − 86·z0m^0.375)``
         # returns ≈0.49 m — an unphysically large ocean heat roughness (z0h ≫
         # z0m) that corrupts the ECHAM-Louis neutral heat/moisture exchange.
-        z0_water = roughness[:, 0] * jnp.exp(2.0 - 86.0 * roughness[:, 0] ** 0.375)
+        z0_water = roughness[:, 0] * jnp.exp(2.0 - 86.276 * roughness[:, 0] ** 0.375)
         z0_ice = roughness[:, 1]
         z0_land = roughness[:, 2]
         roughness_heat = jnp.stack([z0_water, z0_ice, z0_land], axis=1)
@@ -1155,6 +1206,7 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         vdiff_tendencies, vdiff_diagnostics = vertical_diffusion_column(
             vdiff_state, params, dt, couple_surface=self.couple_surface,
             land=land_inputs,
+            momentum_only=self.couple_surface_momentum_only,
         )
 
         u_tend = vdiff_tendencies.u_tendency.T
@@ -1188,6 +1240,66 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         # reported == delivered == column-integrated tendency, exactly).
         # ``EchamSurface`` republishes these as the public "surface" fluxes.
         sfc_fluxes = vdiff_diagnostics.surface_fluxes
+        if getattr(self, "_presc", None) is not None:
+            # prescribed tphysac (2026-09-19): the SPCAM training fields
+            # stend_ac/qtend_ac are the surface fluxes deposited into the
+            # lowest layer (their column integrals equal SHF/LHF), so the
+            # faithful override is on the FLUX, not the mixing profile:
+            # keep this term's diffusion and add a bottom-layer correction
+            # that brings the column's surface heat/moisture input to the
+            # prescribed FLUXT/FLUXQ; publish the prescribed fluxes so the
+            # surface scheme and the NN see them.
+            from jcm.physics.forcing.prescribed_tphysac import pick
+            pr = self._presc.get_value()
+            # The ResCu term ran earlier this step and already incremented its
+            # counter, so the current step index is steps_done - 1.
+            rc = diagnostics.get("rescu")
+            k = (rc.steps_done - 1) if rc is not None else 0
+            p = pick(pr, k)
+            p_fluxq, p_shf, p_lhf = p["fluxq"], p["shf"], p["lhf"]
+            if self._presc_mode == "deposit":
+                if "dtdt_bot" in p:
+                    temp_tend = jnp.zeros_like(temp_tend).at[-1].set(p["dtdt_bot"].astype(temp_tend.dtype))
+                    qv_tend = jnp.zeros_like(qv_tend).at[-1].set(p["dqdt_bot"].astype(qv_tend.dtype))
+                elif "dtdt" in p:
+                    temp_tend = jnp.broadcast_to(p["dtdt"], temp_tend.shape).astype(temp_tend.dtype)
+                    qv_tend = jnp.broadcast_to(p["dqdt"], qv_tend.shape).astype(qv_tend.dtype)
+                else:
+                    raise ValueError("prescribed_tphysac_mode='deposit' needs stend/qtend in the file; use 'deposit_flux' with the annual file")
+            elif self._presc_mode == "deposit_flux":
+                g = 9.80665
+                dp_bot = pressure_half[-1] - pressure_half[-2]        # (ncols,), > 0, top-first
+                temp_tend = jnp.zeros_like(temp_tend).at[-1].set((p_shf * g / (c.cpd * dp_bot)).astype(temp_tend.dtype))
+                qv_tend = jnp.zeros_like(qv_tend).at[-1].set((p_fluxq * g / dp_bot).astype(qv_tend.dtype))
+            else:
+                g = 9.80665
+                dp_bot = pressure_half[-1] - pressure_half[-2]        # (ncols,), > 0, top-first
+                dT_corr = (p_shf - sfc_fluxes.sensible_heat) * g / (c.cpd * dp_bot)
+                dq_corr = (p_fluxq - sfc_fluxes.evaporation) * g / dp_bot
+                temp_tend = temp_tend.at[-1].add(dT_corr.astype(temp_tend.dtype))
+                qv_tend = qv_tend.at[-1].add(dq_corr.astype(qv_tend.dtype))
+            sfc_fluxes = sfc_fluxes._replace(
+                evaporation=p_fluxq.astype(sfc_fluxes.evaporation.dtype),
+                sensible_heat=p_shf.astype(sfc_fluxes.sensible_heat.dtype),
+                latent_heat=p_lhf.astype(sfc_fluxes.latent_heat.dtype))
+        elif self._presc_mode == "deposit_own":
+            # SPCAM host convention with the host's own fluxes: no T/q
+            # diffusion, surface fluxes deposited into the bottom layer.
+            g = 9.80665
+            dp_bot = pressure_half[-1] - pressure_half[-2]            # (ncols,), > 0, top-first
+            temp_tend = jnp.zeros_like(temp_tend).at[-1].set(
+                (sfc_fluxes.sensible_heat * g / (c.cpd * dp_bot)).astype(temp_tend.dtype))
+            qv_tend = jnp.zeros_like(qv_tend).at[-1].set(
+                (sfc_fluxes.evaporation * g / dp_bot).astype(qv_tend.dtype))
+        elif self._presc_mode == "interior_off":
+            # 2026-09-24: the SPCAM tphysac convention for the FORCED-SURFACE
+            # mode (#301, couple_surface=False): no host diffusion of T and q at
+            # all; the PrescribedSurfaceFlux term deposits the prescribed
+            # SHF/evaporation into the bottom layer and the NN owns the
+            # boundary-layer mixing of heat and moisture. Momentum, TKE and
+            # qc/qi diffusion stay live.
+            temp_tend = jnp.zeros_like(temp_tend)
+            qv_tend = jnp.zeros_like(qv_tend)
 
         # ``tke_tend`` carries the source step and the implicit transport
         # (``vertical_diffusion_column``). The transport of a non-negative

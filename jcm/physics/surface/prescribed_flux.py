@@ -227,6 +227,13 @@ class PrescribedSurfaceFlux(PhysicsTerm):
     )
     provides: ClassVar[tuple[str, ...]] = ()
 
+    def __init__(self, momentum: bool = True):
+        """``momentum=False`` (2026-09-24): deliver only the heat and moisture
+        fluxes; the stresses stay with the interactive vdiff drag (pair with
+        ``TteTkeVerticalDiffusion(couple_surface=True,
+        couple_surface_momentum_only=True)``)."""
+        self._momentum = bool(momentum)
+
     def augment_probe_forcing(self, forcing: ForcingData) -> ForcingData:
         """Seed the shape probe's ``prescribed_*`` fields with zeros.
 
@@ -293,15 +300,20 @@ class PrescribedSurfaceFlux(PhysicsTerm):
         # Positive-down stress removes momentum from the atmosphere.
         du = -stress_u * g_over_dp
         dv = -stress_v * g_over_dp
-        u_tend = zeros.at[-1].set(du)
-        v_tend = zeros.at[-1].set(dv)
-        # The sensible heat flux is a flux of dry static energy, heating the
-        # layer at its moist heat capacity, and the kinetic energy the stress
-        # removes returns as heat — as the interactive solve delivers both
-        # (ECHAM's c_pd·(1 + vtmpc2·q) and zdis, vdiff.f90 l.1418-1446).
-        u_bot = state.u_wind[-1]
-        v_bot = state.v_wind[-1]
-        ke_loss = -(u_bot * du + v_bot * dv) - 0.5 * dt * (du * du + dv * dv)
+        if getattr(self, "_momentum", True):
+            u_tend = zeros.at[-1].set(du)
+            v_tend = zeros.at[-1].set(dv)
+            # The sensible heat flux is a flux of dry static energy, heating the
+            # layer at its moist heat capacity, and the kinetic energy the stress
+            # removes returns as heat — as the interactive solve delivers both
+            # (ECHAM's c_pd·(1 + vtmpc2·q) and zdis, vdiff.f90 l.1418-1446).
+            u_bot = state.u_wind[-1]
+            v_bot = state.v_wind[-1]
+            ke_loss = -(u_bot * du + v_bot * dv) - 0.5 * dt * (du * du + dv * dv)
+        else:   # rescu-sso: momentum left to the interactive solve (prescribed_surface_flux.momentum=false), no stress and no KE return
+            u_tend = zeros
+            v_tend = zeros
+            ke_loss = 0.0
         cp_bot = c.cpd * (1.0 + c.vtmpc2 * state.specific_humidity[-1])
         t_tend = zeros.at[-1].set((shf * g_over_dp + ke_loss) / cp_bot)
 
@@ -329,13 +341,14 @@ class PrescribedSurfaceFlux(PhysicsTerm):
         # ice enthalpy on its own side of the interface (documented in the
         # design doc).
         vdiff = diagnostics["vertical_diffusion"]
+        stress_fields = (dict(surface_stress_u=stress_u, surface_stress_v=stress_v)
+                         if getattr(self, "_momentum", True) else {})
         vdiff = vdiff.copy(
             surface_evaporation=evap,
             surface_sensible_heat=shf,
             surface_latent_heat=c.alhc * evap,
-            surface_stress_u=stress_u,
-            surface_stress_v=stress_v,
             qv_tendency=vdiff.qv_tendency + q_tend,
+            **stress_fields,
         )
 
         from jcm.physics.diagnostics.moist_air_state import advance_thermo_run

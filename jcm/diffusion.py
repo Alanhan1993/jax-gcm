@@ -210,6 +210,24 @@ class DiffusionFilter:
         return cls.echam_lmidatm(truncation=63, layers=47)
 
     @classmethod
+    def echam_t63_l38(cls):
+        """ECHAM-style ``lmidatm`` profile for the T63 x 38-level training grid (2026-10-05).
+
+        The L38 grid is the CAM5 L30 stack topped by the 8 upper levels of ECHAM L47, so the
+        L47 T63 order profile (4 x del2, 3 x del4, 2 x del6, then del8) is applied with the
+        del8 run shortened to the remaining 29 levels. Base timescale = ECHAM T63 dampth (7 h).
+        Explicit kind only: ``diffusion.kind=auto`` still returns the SPEEDY profile for L38.
+        """
+        level_orders = jnp.asarray([1] * 4 + [2] * 3 + [3] * 2 + [4] * 29, dtype=jnp.int32)
+        base_tau = echam_dampth_hours(63) * 3600.0
+        return cls(
+            div_timescale=base_tau / 5.0, div_order=1,
+            vor_q_timescale=base_tau, vor_q_order=2,
+            temp_timescale=base_tau / 0.4, temp_order=2,
+            level_orders_div=level_orders, level_orders_vor_q=level_orders, level_orders_temp=level_orders,
+        )
+
+    @classmethod
     def echam_lmidatm(cls, truncation: int, layers: int):
         """ECHAM6.3 ``lmidatm`` level-dependent hyperdiffusion for a grid.
 

@@ -256,11 +256,22 @@ def dataset_on_model_grid(coords, start: str, end: str, *,
 
 
 def nudging_target(coords, start: str, end: str, *, freq: str = "6h",
-                   cache: bool = True):
-    """Build a time-varying :class:`~jcm.nudging.NudgingTarget` for the window."""
+                   cache: bool = True,
+                   variables: tuple[str, ...] = ("u", "v", "T"),
+                   interpolate: bool = False):
+    """Build a time-varying :class:`~jcm.nudging.NudgingTarget` for the window.
+
+    ``variables`` may include ``"q"`` (humidity nudging, 2026-09-20);
+    ``interpolate=True`` selects linear interpolation between samples
+    (``BY_DATE_INTERP``) instead of the stepped ``BY_DATE`` pick, so a
+    daily-sampled target still varies smoothly through the day.
+    """
+    from jcm.forcing import BY_DATE, BY_DATE_INTERP
     from jcm.nudging import NudgingTarget
-    ds = dataset_on_model_grid(coords, start, end, freq=freq, cache=cache)
-    return NudgingTarget.from_dataset(ds)
+    ds = dataset_on_model_grid(coords, start, end, freq=freq, cache=cache,
+                               variables=tuple(variables))
+    return NudgingTarget.from_dataset(
+        ds, align_mode=BY_DATE_INTERP if interpolate else BY_DATE)
 
 
 def initial_state(coords, date: str, *, cache: bool = True):

@@ -161,6 +161,70 @@ def get_echam_levels(nlevels: int) -> 'HybridCoordinates':
 
         return _checked_hybrid(a_boundaries, b_boundaries)
 
+    elif nlevels == 30:
+        # CAM5 (CESM1.1) standard 30-level table: ``hyai*P0`` / ``hybi``
+        # (P0 = 1000 hPa) transcribed from a CESM1.1 SPCAM ``cam.r``
+        # restart (2026-09-01). Same TOA-first orientation and Pa units
+        # as the tables above. Lid at ~2.26 hPa with a thick top layer
+        # (unlike the p=0 ECHAM lids), pure pressure levels down to
+        # ~120 hPa, then hybrid to the surface. Purpose: run
+        # ECHAM-family physics and NN parameterizations trained on
+        # CAM5/SPCAM columns on their native vertical grid without
+        # regridding.
+        a_boundaries = jnp.array([
+            225.52395239472, 503.16918641329, 1015.79474285245,
+            1855.53170740604, 3066.91229343414, 4586.74766123295,
+            6332.34828710556, 8070.14182209969, 9494.10423636436,
+            11169.32108998299, 13140.12706279755, 15458.68068933487,
+            18186.33526563644, 17459.79934930801, 16605.06576299667,
+            15599.51603412628, 14416.54115915298, 13024.83081817627,
+            11387.55679130554, 9461.38575673103, 7534.44507718086,
+            5765.89405536652, 4273.46378564835, 3164.26791250706,
+            2522.12174236774, 1919.67375576496, 1361.80268600583,
+            853.10889407992, 397.88181893528, 0.00000000000,
+            0.00000000000
+        ])
+
+        b_boundaries = jnp.array([
+            0.00000000000, 0.00000000000, 0.00000000000,
+            0.00000000000, 0.00000000000, 0.00000000000,
+            0.00000000000, 0.00000000000, 0.00000000000,
+            0.00000000000, 0.00000000000, 0.00000000000,
+            0.00000000000, 0.03935482726, 0.08565375954,
+            0.14012205601, 0.20420117676, 0.27958691120,
+            0.36827436090, 0.47261056304, 0.57698851824,
+            0.67278695107, 0.75362843275, 0.81371098757,
+            0.84849464893, 0.88112789392, 0.91134643555,
+            0.93890124559, 0.96355980635, 0.98511219025,
+            1.00000000000
+        ])
+
+        return HybridCoordinates(
+            a_boundaries=a_boundaries,
+            b_boundaries=b_boundaries,
+        )
+
+    elif nlevels == 38:
+        # CAM5 L30 with the L47 mesospheric extension (2026-09-06): the
+        # full 30-layer CAM5 table above, plus the 8 pure-pressure L47
+        # layers that sit above the CAM5 lid (interfaces 0..150.5 Pa;
+        # L47's next interface, 235 Pa, nearly coincides with the CAM5
+        # lid at 225.5 Pa, and the seam dlnp of 0.40 is smoother than
+        # CAM5's own 0.80 first-layer spacing). Purpose: NN
+        # parameterizations trained on CAM5 columns keep their native
+        # 30 levels bit-exactly as the BOTTOM 30 layers, while RRTMGP
+        # and the upper sponge get the mesospheric column they are
+        # validated on at L47 (a bare CAM5 lid otherwise leaves the top
+        # levels without a physically meaningful equilibrium).
+        l47 = get_echam_levels(47)
+        l30 = get_echam_levels(30)
+        return HybridCoordinates(
+            a_boundaries=jnp.concatenate(
+                [l47.a_boundaries[:8], l30.a_boundaries]),
+            b_boundaries=jnp.concatenate(
+                [jnp.zeros(8), l30.b_boundaries]),
+        )
+
     else:
         raise ValueError(f"No built-in level definition for {nlevels} levels. "
-                        f"Available: 47, 95")
+                        f"Available: 30, 38, 40, 47, 95")

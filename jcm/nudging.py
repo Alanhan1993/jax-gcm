@@ -34,7 +34,7 @@ import tree_math
 from flax import nnx
 
 from jcm.forcing import (
-    ForcingData, BY_DATE, WRAP_YEAR, TimeSeries, _host_epoch_seconds,
+    ForcingData, BY_DATE, BY_DATE_INTERP, WRAP_YEAR, TimeSeries, _host_epoch_seconds,
     make_time_series)
 from jcm.physics.composable_physics import ComposablePhysics
 from jcm.physics.physics_term import PhysicsTerm
@@ -78,7 +78,7 @@ class NudgingTarget:
                      u_var: str = "u", v_var: str = "v",
                      T_var: str = "T", q_var: str = "q",
                      time_var: Optional[str] = "time",
-                     persist: str = "strict") -> "NudgingTarget":
+                     align_mode=BY_DATE, persist: str = "strict") -> "NudgingTarget":
         """Build a :class:`NudgingTarget` from an xarray Dataset.
 
         Args:
@@ -128,7 +128,7 @@ class NudgingTarget:
             times = _time_axis_from_ds(ds.rename({time_var: "time"}))
 
             def ts(a):
-                return make_time_series(a, times, align_mode=BY_DATE,
+                return make_time_series(a, times, align_mode=align_mode,
                                         persist=persist)
 
             return cls(u_wind=ts(u), v_wind=ts(v), temperature=ts(T),

@@ -1120,6 +1120,40 @@ class DinosaurDycore(DynamicalCore):
             )
         return state_next
 
+    def _fix_humidity_mass(self, state_ref, state_new):
+        """Proportional global mass fixer for the modal ``specific_humidity``.
+
+        Rescales the post-transport humidity by one global factor so that
+        ``∫ q dp`` equals the post-physics, pre-transport value (Diamantakis &
+        Flemming 2014, as :meth:`_fix_nodal_tracer_mass` does for the nodal
+        tracers). A scalar factor commutes with the spectral transform, so the
+        modal field is scaled directly; the integrals are evaluated nodally
+        with the Gaussian quadrature weights. Same [2/3, 1.5] clip and
+        empty-field guard as the nodal fixer.
+        """
+        key = "specific_humidity"
+        if key not in state_new.tracers:
+            return state_new
+        w = jnp.asarray(self.coords.horizontal.quadrature_weights)
+        to_nodal = self.coords.horizontal.to_nodal
+        dp_ref = self._nodal_tracer_column_weight(state_ref)
+        dp_new = self._nodal_tracer_column_weight(state_new)
+        q_ref = to_nodal(state_ref.tracers[key])
+        q_new = to_nodal(state_new.tracers[key])
+        target = jnp.sum(q_ref * dp_ref * w)
+        current = jnp.sum(q_new * dp_new * w)
+        tiny = jnp.asarray(1e-300, dtype=q_new.dtype) if \
+            q_new.dtype == jnp.float64 else jnp.asarray(1e-30, q_new.dtype)
+        ok = (current > tiny) & (target > tiny)
+        safe_current = jnp.where(ok, current, 1.0)
+        safe_target = jnp.where(ok, target, 1.0)
+        scale = jnp.where(
+            ok, jnp.clip(safe_target / safe_current, 2.0 / 3.0, 1.5), 1.0,
+        )
+        tracers = dict(state_new.tracers)
+        tracers[key] = tracers[key] * scale.astype(tracers[key].dtype)
+        return state_new.replace(tracers=tracers)
+
     def _nodal_tracer_column_weight(self, state) -> jnp.ndarray:
         """Per-cell air-mass weight ``dp`` [nondim] for the mass-fixer integrals."""
         ps = jnp.exp(
@@ -1176,38 +1210,6 @@ class DinosaurDycore(DynamicalCore):
             tracers[name] = q_new * _proportional_mass_scale(
                 target, current, q_new.dtype)
         return state_new.replace(tracers=tracers)
-
-    def _fix_humidity_mass(self, state_ref, state_new):
-        """Proportional global mass fixer for the modal ``specific_humidity``.
-
-        The same fixer as :meth:`_fix_nodal_tracer_mass` (one global factor,
-        restoring ``∫ q·dp`` to its post-physics, pre-transport value),
-        applied to humidity, which the SL core keeps modal for the implicit
-        q↔Tv coupling. The integral is taken over the gridpoint field
-        (``to_nodal`` of the modal coefficients, the same Gaussian
-        quadrature and ``dp`` as the nodal tracers), and the factor scales
-        the modal coefficients: the transform is linear, so the gridpoint
-        field — and its integral — scale exactly.
-
-        The fixer's job is the residual of a transport that is already
-        accurate (cubic vertical interpolation leaves ~1e-3 of the linear
-        error); it is not a substitute for that accuracy, because one global
-        factor cannot undo an error that is spatially structured. A no-op
-        (factor exactly 1) on a dry or cold-start-empty humidity field.
-        """
-        name = "specific_humidity"
-        if name not in state_new.tracers:
-            return state_new
-        to_nodal = self.coords.horizontal.to_nodal
-        w = jnp.asarray(self.coords.horizontal.quadrature_weights)
-        q_new = state_new.tracers[name]
-        target = jnp.sum(to_nodal(state_ref.tracers[name])
-                         * self._nodal_tracer_column_weight(state_ref) * w)
-        current = jnp.sum(to_nodal(q_new)
-                          * self._nodal_tracer_column_weight(state_new) * w)
-        scale = _proportional_mass_scale(target, current, q_new.dtype)
-        return state_new.replace(
-            tracers={**state_new.tracers, name: q_new * scale})
 
     def sim_time(self, state: State) -> jnp.ndarray:
         return state.sim_time

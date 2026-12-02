@@ -489,6 +489,7 @@ class NNEmulatorRadiation(PhysicsTerm):
         n_bnd_lw: int = 16,
         zero_tendency: bool = False,
         weights_file: str | None = None,
+        nn_condensate: bool = False,
     ):
         """Hold the scheme-native :class:`RadiationParameters` (with NN weights).
 
@@ -529,6 +530,9 @@ class NNEmulatorRadiation(PhysicsTerm):
         # the weights did not come from a file, or from a file predating the
         # metadata field.
         trained_n_levels = None
+        # 2026-09-23 (hanyilun): same-step NN condensate (ResCu/NN-cloud), the
+        # jcm analogue of HyCAM's CLDLIQ/CLDICE overwrite; mirrors RRTMGPRadiation.
+        self._nn_condensate = bool(nn_condensate)
         if weights_file == "auto":
             # The packaged default (same convention as ``ozone_file: auto``):
             # per_band 14/16-band, 64-unit weights trained on the v3 labels
@@ -814,6 +818,12 @@ class NNEmulatorRadiation(PhysicsTerm):
         cloud_water, cloud_ice, cloud_fraction = radiation_cloud_fields(
             state, diagnostics,
         )
+        if getattr(self, "_nn_condensate", False):
+            # Same-step NN condensate from the clouds diagnostic (kg/kg, same
+            # convention as the tracers), exactly as RRTMGPRadiation does.
+            clouds_nn = diagnostics["clouds"]
+            cloud_water = jnp.reshape(clouds_nn.qc, (nlev, ncols))
+            cloud_ice = jnp.reshape(clouds_nn.qi, (nlev, ncols))
 
         chemistry = diagnostics["chemistry"]
         ozone_vmr = chemistry.ozone_mole_fraction()
