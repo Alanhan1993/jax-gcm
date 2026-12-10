@@ -540,3 +540,114 @@ class TestPrescribedLandTemperature:
                         "TteTkeVerticalDiffusion",
             "land_params": {"land_temperature": "prescribed"}})
         assert term.land_params.get_value().land_temperature == "prescribed"
+
+
+class TestBulkSurfaceFluxes:
+    """``surface_bulk``: the tile fluxes formed without the column's heat and moisture solve.
+
+    A host that deposits the surface fluxes into its lowest layer instead of
+    diffusing heat and moisture (the ``deposit_bulk`` modes of
+    ``TteTkeVerticalDiffusion``) needs fluxes that do not come out of the
+    column solve. These pin the two closures against the bulk formula written
+    out by hand and against the coupled solve in the limit they stand for.
+    """
+
+    def _tiles(self, state, frac, c_h=(0.03, 0.01, 0.02)):
+        return TestPerTileCoupling()._tiles(state, frac, c_h)
+
+    def _hand_fluxes(self, state, params, tiles, implicit):
+        rho = np.asarray(_surface_air_density(state))[:, None]
+        k = DT * params.tpfac1 * rho * np.asarray(tiles.exchange_heat) / np.asarray(
+            state.air_mass)[:, -1:]
+        x_s = np.asarray(surface_heat_variable(tiles.temperature, tiles.saturation_humidity))
+        q_s = np.asarray(tiles.saturation_humidity)
+        x_a = np.asarray(heat_variable(state))[:, -1:]
+        q_a = np.asarray(state.qv)[:, -1:]
+        damp = 1.0 / (1.0 + k) if implicit else 1.0
+        frac = np.asarray(tiles.fraction)
+        ch = np.asarray(tiles.exchange_heat)
+        sh = np.sum(frac * rho * c.cpd * ch * (x_s - x_a) * damp, axis=1)
+        ev = np.sum(frac * rho * ch * (q_s - q_a) * damp, axis=1)
+        return sh, ev
+
+    def test_fluxes_are_the_bulk_formula_and_leave_the_column_alone(self):
+        """Explicit: ``ρ·C·(X_s − X_K)`` on the step-start lowest level; implicit:
+        the same over ``1 + k``. Neither puts the flux into the column: heat and
+        moisture tendencies are those of the zero-flux bottom.
+        """
+        with float64():
+            state = _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0)
+            params = VDiffParameters.default()
+            kk = uniform_conductances(state, 6.0)
+            tiles = self._tiles(state, (0.6, 0.4, 0.0))
+            closed, _, _ = vertical_diffusion_step(state, params, kk, DT)
+            for mode in ("explicit", "implicit"):
+                tend, fluxes, _ = vertical_diffusion_step(
+                    state, params, kk, DT, surface_tiles=tiles, surface_bulk=mode)
+                sh, ev = self._hand_fluxes(state, params, tiles, mode == "implicit")
+                np.testing.assert_allclose(fluxes.sensible_heat, sh, rtol=1e-10)
+                np.testing.assert_allclose(fluxes.evaporation, ev, rtol=1e-10)
+                np.testing.assert_allclose(tend.temperature_tendency,
+                                           closed.temperature_tendency, rtol=0, atol=0)
+                np.testing.assert_allclose(tend.qv_tendency, closed.qv_tendency, rtol=0, atol=0)
+
+    def test_implicit_is_the_coupled_solve_of_a_column_without_interior_exchange(self):
+        """With no interior heat/moisture exchange the coupled solve deposits the
+        whole flux in the lowest layer, which is what the implicit bulk closure
+        assumes: fluxes and the land skin agree to round-off.
+        """
+        with float64():
+            state = _land_column(ncol=2, land=0.5, water=0.3, ice=0.2)
+            state, _, _ = _with_factors(state, w=0.6, h=0.7)
+            params = VDiffParameters.default()
+            still = uniform_conductances(state, 0.0)
+            _, diag_c = vertical_diffusion_column(state, params, DT, land=_land_inputs(state))
+            tiles = SurfaceTiles(
+                fraction=state.surface_fraction, exchange_heat=diag_c.surface_exchange_heat,
+                exchange_moisture=diag_c.surface_exchange_moisture,
+                cair=state.surface_cair, csat=state.surface_csat,
+                temperature=state.surface_temperature,
+                saturation_humidity=_qsat(state.surface_temperature, state.pressure_half[:, -1:]),
+                sublimation_fraction=state.surface_sublimation_fraction,
+                land=_land_inputs(state))
+            _, f_c, land_c = vertical_diffusion_step(state, params, still, DT, surface_tiles=tiles)
+            _, f_b, land_b = vertical_diffusion_step(
+                state, params, still, DT, surface_tiles=tiles, surface_bulk="implicit")
+            for name in ("sensible_heat", "evaporation", "latent_heat"):
+                np.testing.assert_allclose(getattr(f_b, name), getattr(f_c, name), rtol=1e-9)
+            np.testing.assert_allclose(land_b.temperature, land_c.temperature, rtol=1e-11)
+            assert np.all(np.abs(np.asarray(f_c.sensible_heat)) > 1.0)
+
+    def test_column_entry_point_and_gradient(self):
+        """``vertical_diffusion_column`` forwards the mode, returns finite fluxes
+        of the coupled solve's sign, and they are differentiable in the lowest level.
+        """
+        with float64():
+            state = _land_column(ncol=2, land=0.5, water=0.3, ice=0.2)
+            state, _, _ = _with_factors(state, w=0.6, h=0.7)
+            params = VDiffParameters.default()
+            _, d_c = vertical_diffusion_column(state, params, DT, land=_land_inputs(state))
+            for mode in ("explicit", "implicit"):
+                _, d_b = vertical_diffusion_column(
+                    state, params, DT, land=_land_inputs(state), surface_bulk=mode)
+                for name in ("sensible_heat", "evaporation"):
+                    got = np.asarray(getattr(d_b.surface_fluxes, name))
+                    ref = np.asarray(getattr(d_c.surface_fluxes, name))
+                    assert np.all(np.isfinite(got)) and np.all(np.sign(got) == np.sign(ref))
+
+                def sensible(t_low, mode=mode):
+                    s = state._replace(temperature=state.temperature.at[:, -1].set(t_low))
+                    _, d = vertical_diffusion_column(
+                        s, params, DT, land=_land_inputs(s), surface_bulk=mode)
+                    return jnp.sum(d.surface_fluxes.sensible_heat)
+
+                g = jax.grad(sensible)(state.temperature[:, -1])
+                assert np.all(np.isfinite(np.asarray(g))) and np.all(np.asarray(g) < 0.0)
+
+    def test_unknown_mode_is_refused(self):
+        state = _make_marine_bl_state(ncol=1, sst_offset=4.0, wind=8.0)
+        tiles = self._tiles(state, (1.0, 0.0, 0.0))
+        with np.testing.assert_raises(ValueError):
+            vertical_diffusion_step(state, VDiffParameters.default(),
+                                    uniform_conductances(state, 6.0), DT,
+                                    surface_tiles=tiles, surface_bulk="bulk")

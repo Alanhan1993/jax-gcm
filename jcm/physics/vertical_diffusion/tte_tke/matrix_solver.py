@@ -7,6 +7,8 @@ and heat and moisture couple to the surface tiles through the Richtmyer–Morton
 relations.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 
@@ -482,9 +484,15 @@ def _momentum_stress(solution, state, params, surface_momentum):
     return stress_u, stress_v
 
 
+#: The values of ``surface_bulk``: how the lowest level a tile exchanges
+#: with is formed when the heat and moisture fluxes are NOT coupled to the
+#: column's diffusion (see :func:`couple_surface_tiles`).
+SURFACE_BULK_MODES = ("explicit", "implicit")
+
+
 def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
                          matrix_system: VDiffMatrixSystem, dt: float,
-                         tiles: SurfaceTiles):
+                         tiles: SurfaceTiles, surface_bulk: str = None):
     """Heat and moisture coupled to the surface tile by tile, as ECHAM does.
 
     ECHAM eliminates the column from the top once (``vdiff.f90:887-931``),
@@ -515,10 +523,38 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     tile's heat capacity ``c_p,s = c_pd·(1 + vtmpc2·q_s)`` (``zcpq``,
     ``mo_surface_land.f90`` l.329-331) and ``s_K = E·ŝ + c_pd·F``.
 
+    **Bulk fluxes** (``surface_bulk``). The tile fluxes are a bulk formula,
+    ``ρ·C_t·(X̂_s,t − X̂_K,t)``; only the lowest-level value ``X̂_K,t`` they
+    are evaluated against comes from the column's diffusion. A host that does
+    not diffuse heat and moisture itself (the SPCAM convention, where the
+    surface fluxes are deposited into the lowest layer and a CRM or its
+    emulator does the mixing) has no column solve to take that value from, and
+    with ``surface_bulk`` set the same ``E``/``F`` relation is closed without
+    one, so the fluxes depend on the lowest level, the surface and the
+    exchange coefficients only — neither the interior diffusivities nor the
+    tridiagonal elimination enter them, in the forward pass or in a gradient:
+
+    * ``"explicit"``: ``E = 0``, ``F = X_K`` — the step-start lowest level, the
+      bulk formula of a flux coupler (CESM's ``shr_flux_atmOcn`` evaluates the
+      ocean fluxes from the lowest-level state the same way).
+    * ``"implicit"``: ``E = k/(1 + k)``, ``F = X_K/(1 + k)`` (moisture with
+      ``cair``/``csat``) — the lowest layer ALONE takes the flux implicitly,
+      i.e. the Richtmyer–Morton relation of a column without interior
+      exchange (``D = 1``, ``R = X_K/α``). It is the flux that is consistent
+      with depositing into that one layer, and it cannot overshoot the
+      surface value however large ``k = Δt·α·ρ_s·C_t·g/Δp_K`` is, which the
+      explicit form does for ``k/α > 1``.
+
+    Either way the land skin balance, the melt cap and the per-tile fluxes
+    below are the coupled ones evaluated against that ``X̂_K,t``; no column
+    solution is returned, and the caller deposits the grid fluxes.
+
     Returns:
         ``(T_solution, q_solution, VDiffSurfaceFluxes-without-stress parts,
-        land outputs or None)``: the bb-unit solutions ``(ncol, nlev)``, a dict
-        of grid fluxes, and :class:`LandBalanceOutputs`.
+        land outputs or None)``: the bb-unit solutions ``(ncol, nlev)``
+        (``None`` for both with ``surface_bulk``: the column keeps its
+        zero-flux-bottom solution), a dict of grid fluxes, and
+        :class:`LandBalanceOutputs`.
 
     """
     tp1, tp2, tp3 = params.tpfac1, params.tpfac2, params.tpfac3
@@ -529,16 +565,35 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
                                       mc[:, :, 2, imat], rhs[:, :, ivar])
         return cp, dp, pivot[:, -1], dp[:, -1] * pivot[:, -1]
 
-    cp_t, dp_t, den_t, r_t = eliminate(2, 1)
-    cp_q, dp_q, den_q, r_q = eliminate(3, 2)
+    if surface_bulk is not None and surface_bulk not in SURFACE_BULK_MODES:
+        raise ValueError(f"surface_bulk must be None or one of {SURFACE_BULK_MODES}, "
+                         f"got {surface_bulk!r}")
 
     rho_s = _surface_air_density(state)
     k_scale = (dt * tp1 * rho_s / state.air_mass[:, -1])[:, None]
     k_h = k_scale * tiles.exchange_heat
     k_q = k_scale * tiles.exchange_moisture
-    en, fn, eq, fq = jsbach_land.richtmyer_morton(
-        den_t[:, None], den_q[:, None], r_t[:, None], r_q[:, None], k_h, k_q,
-        tiles.cair, tiles.csat, tp1)
+    if surface_bulk is None:
+        cp_t, dp_t, den_t, r_t = eliminate(2, 1)
+        cp_q, dp_q, den_q, r_q = eliminate(3, 2)
+        en, fn, eq, fq = jsbach_land.richtmyer_morton(
+            den_t[:, None], den_q[:, None], r_t[:, None], r_q[:, None], k_h, k_q,
+            tiles.cair, tiles.csat, tp1)
+    else:
+        # The lowest level every tile sees, in the solver's variables: the
+        # heat variable (dry static energy over c_pd) and the humidity.
+        x_air = heat_variable(state)[:, -1:]
+        q_air = state.qv[:, -1:]
+        if surface_bulk == "explicit":
+            en = jnp.zeros_like(k_h)
+            eq = jnp.zeros_like(k_q)
+            fn = x_air + en
+            fq = q_air + eq
+        else:
+            one = jnp.ones_like(x_air)
+            en, fn, eq, fq = jsbach_land.richtmyer_morton(
+                one, one, x_air / tp1, q_air / tp1, k_h, k_q,
+                tiles.cair, tiles.csat, tp1)
 
     cpd = c.cpd
     q_s = tiles.saturation_humidity
@@ -584,8 +639,11 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     x_k = en * x_s + fn                      # X̂_K per tile (update_land)
     q_k = eq * q_s + fq
     frac = tiles.fraction
-    sol_t = back_substitute(cp_t, dp_t, tp2 * jnp.sum(frac * x_k, axis=1))
-    sol_q = back_substitute(cp_q, dp_q, tp2 * jnp.sum(frac * q_k, axis=1))
+    if surface_bulk is None:
+        sol_t = back_substitute(cp_t, dp_t, tp2 * jnp.sum(frac * x_k, axis=1))
+        sol_q = back_substitute(cp_q, dp_q, tp2 * jnp.sum(frac * q_k, axis=1))
+    else:
+        sol_t = sol_q = None
 
     rho = rho_s[:, None]
     sh_t = rho * cpd * tiles.exchange_heat * (x_s - x_k)
@@ -623,7 +681,7 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     return sol_t, sol_q, fluxes, land_out
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("surface_bulk",))
 def vertical_diffusion_step(
     state: VDiffState,
     params: VDiffParameters,
@@ -631,6 +689,7 @@ def vertical_diffusion_step(
     dt: float,
     surface_momentum: tuple = None,
     surface_tiles: SurfaceTiles = None,
+    surface_bulk: str = None,
 ) -> tuple:
     """Perform one vertical diffusion time step.
 
@@ -645,6 +704,12 @@ def vertical_diffusion_step(
         surface_tiles: Optional :class:`SurfaceTiles`: heat and moisture
             coupled tile by tile (:func:`couple_surface_tiles`). ``None``:
             insulating, zero-flux bottom.
+        surface_bulk: Static. ``None``: the tiles are coupled to the column's
+            heat and moisture solve. ``"explicit"`` or ``"implicit"``: the
+            tile fluxes are bulk fluxes against the lowest level
+            (:func:`couple_surface_tiles`) and the column's heat and moisture
+            keep the zero-flux bottom; the fluxes are returned for the caller
+            to deposit and are NOT in the returned tendencies.
 
     Returns:
         ``(tendencies, surface_fluxes, land)`` — tendencies for all variables,
@@ -668,8 +733,9 @@ def vertical_diffusion_step(
     land = None
     if surface_tiles is not None:
         sol_t, sol_q, fluxes, land = couple_surface_tiles(
-            state, params, matrix_system, dt, surface_tiles)
-        solution = solution.at[:, :, 2].set(sol_t).at[:, :, 3].set(sol_q)
+            state, params, matrix_system, dt, surface_tiles, surface_bulk=surface_bulk)
+        if surface_bulk is None:
+            solution = solution.at[:, :, 2].set(sol_t).at[:, :, 3].set(sol_q)
     stress_u = stress_v = zero
     if surface_momentum is not None:
         stress_u, stress_v = _momentum_stress(solution, state, params, surface_momentum)
