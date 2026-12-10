@@ -18,7 +18,8 @@ over 2 and 4 days is the way the TTE-TKE vertical diffusion forms the surface he
   without the mixing. This option runs forward without trouble, so it is there for a user who needs the host
   to mix heat and humidity, but a multi-day gradient through it is not usable as it stands.
 - So the gradient was small only when neither the flux nor the column passed temperature and humidity through
-  the state-dependent exchange coefficient of the closure. The likely cause is the steep slopes of that
+  the state-dependent exchange coefficient of the closure. The coupled flux holds that coefficient of every
+  layer through the elimination, which is why depositing the coupled flux without mixing did not help. The likely cause is the steep slopes of that
   coefficient around its switches; this is a reading of the formulas and has not been measured.
 - The forward climate of a one-year run changes little between the forms.
 - The bulk form is a term option, off by default. Nothing changes for a run that does not select it.
@@ -155,6 +156,37 @@ the surface exchange coefficient of the bulk formula has the same kind of stabil
 For a user of this option: forward use is fine. For training through several days, the obvious next test is
 to keep the exchange coefficients of heat and humidity out of the gradient (the forward model unchanged, no
 tuned number). That has not been tried.
+
+## Why the deposit of the coupled flux did not help
+
+`deposit_own` does not mix temperature and humidity in the column, and its gradient is still large. By the
+reading above this is expected, because the coupled flux itself contains the exchange coefficient `K_h` of
+every layer:
+
+- The implicit solve eliminates the column from the top down and ends with a relation for the lowest level,
+  `X_K = E X_s + F`. `E` and `F` are built from `K_h` of every interface of the column.
+- The surface flux is taken against that new lowest-level value, so it depends on `E` and `F`, and through
+  them on `K_h` of the whole column.
+- Only then is the flux added to the lowest layer, and the mixed profile is not used.
+
+The backward path is therefore still temperature and humidity, then `N2`, `Ri` and `e`, then `K_h` of all
+layers, then `E` and `F`, then the surface flux, then the lowest layer and the temperature and humidity of the
+next step. Leaving out the mixing takes `K_h` out of the direct path of each layer, not out of the flux. The
+bulk flux uses the lowest level, the surface and the surface exchange coefficient only, so `K_h` is out of
+the path altogether.
+
+The 2-day medians with the trained weights follow that order:
+
+| Surface form | Where `K_h` enters the path of temperature and humidity | Median case gradient |
+|---|---|---|
+| `deposit_bulk` | nowhere | 4.0e2 |
+| `deposit_own` | through the flux, one number per column | 3e4 |
+| `deposit_bulk_diffuse` | at every layer | 4.0e7 |
+
+This is a reading of the code path, not a measurement. It does not explain by itself why over 4 days
+`deposit_own` (4e11) was larger than the host with the mixing (7e10). A possible reason is that the whole
+flux, with its sensitivity to `K_h`, lands in one thin layer and is not spread over the column; that has not
+been tested.
 
 ## Forward runs
 
