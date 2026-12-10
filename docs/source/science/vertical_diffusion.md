@@ -139,6 +139,14 @@ the momentum solve, which is kept as CAM5's ``dtk`` is.
 `differentiability` — the fluxes depend on the lowest level and the surface
 only, never on the interior diffusivities or the tridiagonal elimination,
 while the deposited heat and vapour are still mixed by the column solve.
+That mixing is enough to make a multi-day gradient large: in a 2-day window
+(96 steps) the gradient with respect to the weights of the convection network
+was about 1e5 times that of ``deposit_bulk`` (median 4e7 against 4e2 over 12
+cases), with unrelated directions between cases, while the forward run is
+stable. The likely cause is the steep slopes of the exchange coefficient
+around its switches (the stable or unstable branch at ``Ri = 0``, the floor on
+the turbulent energy, weak shear in ``Ri``), not the linear solve. See
+``experiments/rescu_online_training/SURFACE_FLUX_NOTES.md``.
 
 **Code pointers.** ``matrix_solver.py::deposit_and_diffuse_heat_moisture``,
 ``dry_static_energy_over_cp``; ``vertical_diffusion_step(deposit_source=True)``;

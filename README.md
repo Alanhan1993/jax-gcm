@@ -8,6 +8,11 @@
 >
 > - **Read first:** [`experiments/rescu_online_training/SURFACE_FLUX_NOTES.md`](experiments/rescu_online_training/SURFACE_FLUX_NOTES.md)
 >   (what was changed, the gradient tests, the forward runs, what is untested).
+> - **Fluxes first, then mixing (added 10 December 2026):** the option `deposit_bulk_diffuse` deposits the bulk
+>   fluxes and then mixes heat and humidity in the column, for a user who needs that mixing. It runs forward
+>   (a stable one-year run), but the gradient of a 2-day window through it is about 1e5 times that of the
+>   deposit without mixing (median 4e7 against 4e2). The likely cause is the steep slopes of the exchange
+>   coefficient around its switches; the formulas and the numbers are in the notes.
 > - **The change alone:**
 >   [compare with `multiday-gradient-fixes`](https://github.com/Alanhan1993/jax-gcm/compare/multiday-gradient-fixes...bulk-surface-flux-deposit).
 >   The code is in `jcm/physics/vertical_diffusion/tte_tke/` (`matrix_solver.py`, `vertical_diffusion.py`,

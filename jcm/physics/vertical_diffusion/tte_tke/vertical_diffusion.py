@@ -886,6 +886,9 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         #         step, and the dissipation heating of the momentum solve is
         #         kept (matrix_solver.deposit_and_diffuse_heat_moisture). The
         #         T and qv tendencies of the column solve are used as they are.
+        #         Forward use only so far: the gradient of a 2-day window
+        #         through this mode was about 1e5 times that of "deposit_bulk"
+        #         (experiments/rescu_online_training/SURFACE_FLUX_NOTES.md).
         if prescribed_tphysac_mode not in ("flux", "deposit", "deposit_own", "deposit_bulk",
                                            "deposit_bulk_implicit", "deposit_bulk_diffuse",
                                            "deposit_flux", "interior_off"):
