@@ -203,7 +203,9 @@ def prepare_vertical_diffusion_state(
     )
 
 
-@functools.partial(jax.jit, static_argnames=("couple_surface", "momentum_only", "surface_bulk"))
+@functools.partial(jax.jit, static_argnames=("couple_surface", "momentum_only", "surface_bulk",
+                                             "deposit_source", "skip_heat_moisture",
+                                             "dissipation_heating"))
 def vertical_diffusion_column(
     state: VDiffState,
     params: VDiffParameters,
@@ -212,6 +214,9 @@ def vertical_diffusion_column(
     land: LandBalanceInputs = None,
     momentum_only: bool = False,
     surface_bulk: str = None,
+    deposit_source: bool = False,
+    skip_heat_moisture: bool = False,
+    dissipation_heating: bool = False,
 ) -> Tuple[VDiffTendencies, VDiffDiagnostics]:
     """Compute vertical diffusion for a single column.
 
@@ -244,6 +249,19 @@ def vertical_diffusion_column(
             the interior mixing alone and the returned fluxes are for the
             caller to deposit. Momentum is coupled as usual. ``None``
             (default): the fluxes are coupled to the column solve.
+        deposit_source: Static, only with ``surface_bulk``: the bulk fluxes
+            are deposited into the lowest layer before the zero-flux heat and
+            moisture solve, CAM5's order
+            (:func:`~.matrix_solver.deposit_and_diffuse_heat_moisture`), and
+            the returned heat and moisture tendencies include them.
+        skip_heat_moisture: Static, only with ``surface_bulk`` and without
+            ``deposit_source``: the column's heat and humidity systems are not
+            solved and their returned tendencies are zero
+            (:func:`~.matrix_solver.vertical_diffusion_step`), for a caller
+            that deposits the fluxes itself and discards that mixing.
+        dissipation_heating: Static, only with ``skip_heat_moisture``: the
+            returned temperature tendency is the heating by the kinetic energy
+            the momentum mixing removes, instead of zero.
 
     Returns:
         Tuple of (tendencies, diagnostics)
@@ -423,6 +441,9 @@ def vertical_diffusion_column(
         state_for_solver, params, conductances, dt,
         surface_momentum=surface_momentum, surface_tiles=surface_tiles,
         surface_bulk=surface_bulk if surface_tiles is not None else None,
+        deposit_source=deposit_source,
+        skip_heat_moisture=skip_heat_moisture and surface_tiles is not None,
+        dissipation_heating=dissipation_heating and surface_tiles is not None,
     )
     # The solver's TKE and variance tendencies are relative to the post-source
     # values it transported; the caller advances the carried (pre-source)
@@ -761,12 +782,32 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
                  land_params: JsbachLandParameters | None = None,
                  prescribed_tphysac: str | None = None,
                  prescribed_tphysac_mode: str = "flux",
-                 couple_surface_momentum_only: bool = False):
+                 couple_surface_momentum_only: bool = False,
+                 skip_unused_heat_moisture_solve: bool = True,
+                 deposit_energy_consistent: bool = False):
         """Hold the scheme-native :class:`VDiffParameters`.
 
 
         Args:
             params: Scheme parameters (defaults to ECHAM values).
+            skip_unused_heat_moisture_solve: Only for the modes "deposit_bulk"
+                and "deposit_bulk_implicit", whose temperature and humidity
+                tendencies are the deposited bulk fluxes alone. ``True``
+                (default): the column's heat and humidity systems are not
+                built. ``False``: they are solved and their result discarded.
+                The term's output is the same either way; the switch exists to
+                compare the size and compile time of the two programs.
+            deposit_energy_consistent: Only for "deposit_bulk" and
+                "deposit_bulk_implicit". ``False`` (default): the plain
+                deposit, which loses a little energy and water: the heating
+                by the kinetic energy that the
+                momentum mixing removes is not returned (about 1 W/m2), and the
+                deposit divides by a layer mass formed with g = 9.80665 where
+                the model's mass uses ``c.grav`` (0.034 % of the fluxes).
+                ``True``: that heating is added to the temperature tendency at
+                every level (CAM5's ``dtk``, kept by its solver for SPCAM too)
+                and the deposit uses ``c.grav``, so the column receives exactly
+                the surface fluxes plus the dissipated kinetic energy.
             land_params: Constants of the JSBACH land tile
                 (:class:`~jcm.physics.surface.echam.jsbach_land.JsbachLandParameters`),
                 differentiable leaves.
@@ -836,10 +877,21 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         #         bottom-layer deposit DERIVED from the PRESCRIBED fluxes,
         #         SHF*g/(cp*dp) and FLUXQ*g/dp (works with any prescribed
         #         file kind, incl. the annual daily cycle).
+        # "deposit_bulk_diffuse": the CAM5 host's order (HyCAM: CAM5
+        #         compute_vdiff with use_SPCAM=.false.). The fluxes, the land
+        #         skin and every published surface field are those of
+        #         "deposit_bulk"; the fluxes are then deposited into the lowest
+        #         layer as an explicit source BEFORE the zero-flux heat and
+        #         moisture solve, so the deposit is mixed upward within the
+        #         step, and the dissipation heating of the momentum solve is
+        #         kept (matrix_solver.deposit_and_diffuse_heat_moisture). The
+        #         T and qv tendencies of the column solve are used as they are.
         if prescribed_tphysac_mode not in ("flux", "deposit", "deposit_own", "deposit_bulk",
-                                           "deposit_bulk_implicit", "deposit_flux", "interior_off"):
+                                           "deposit_bulk_implicit", "deposit_bulk_diffuse",
+                                           "deposit_flux", "interior_off"):
             raise ValueError(f"unknown prescribed_tphysac_mode {prescribed_tphysac_mode!r}")
-        own_flux_modes = ("deposit_own", "deposit_bulk", "deposit_bulk_implicit")
+        own_flux_modes = ("deposit_own", "deposit_bulk", "deposit_bulk_implicit",
+                          "deposit_bulk_diffuse")
         if prescribed_tphysac_mode in own_flux_modes and prescribed_tphysac:
             raise ValueError(f"prescribed_tphysac_mode={prescribed_tphysac_mode!r} takes no "
                              "prescribed_tphysac file")
@@ -847,7 +899,23 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
         # The bulk-flux modes need the tiles (couple_surface) with their heat
         # and moisture; a momentum-only coupling has no fluxes to form.
         self._surface_bulk = {"deposit_bulk": "explicit",
-                              "deposit_bulk_implicit": "implicit"}.get(prescribed_tphysac_mode)
+                              "deposit_bulk_implicit": "implicit",
+                              "deposit_bulk_diffuse": "explicit"}.get(prescribed_tphysac_mode)
+        self._deposit_source = prescribed_tphysac_mode == "deposit_bulk_diffuse"
+        # "deposit_bulk" and "deposit_bulk_implicit" replace the column's heat
+        # and humidity tendencies by the deposit (see __call__) and take their
+        # fluxes from the bulk formula, so the column's heat and humidity
+        # systems are never used: do not build them (vertical_diffusion_step,
+        # ``skip_heat_moisture``). Default True; False keeps the two unused
+        # solves in the program (same numbers, for comparing compile times).
+        self._skip_heat_moisture = (bool(skip_unused_heat_moisture_solve)
+                                    and self._surface_bulk is not None
+                                    and not self._deposit_source)
+        self._deposit_energy_consistent = bool(deposit_energy_consistent)
+        if self._deposit_energy_consistent and not self._skip_heat_moisture:
+            raise ValueError("deposit_energy_consistent is for the modes 'deposit_bulk' and "
+                             "'deposit_bulk_implicit' with skip_unused_heat_moisture_solve "
+                             f"(mode {prescribed_tphysac_mode!r})")
         if self._surface_bulk is not None and (not couple_surface or couple_surface_momentum_only):
             raise ValueError(f"prescribed_tphysac_mode={prescribed_tphysac_mode!r} needs "
                              "couple_surface=True and couple_surface_momentum_only=False")
@@ -1246,6 +1314,9 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
             land=land_inputs,
             momentum_only=self.couple_surface_momentum_only,
             surface_bulk=self._surface_bulk,
+            deposit_source=self._deposit_source,
+            skip_heat_moisture=self._skip_heat_moisture,
+            dissipation_heating=self._deposit_energy_consistent,
         )
 
         u_tend = vdiff_tendencies.u_tendency.T
@@ -1326,12 +1397,21 @@ class TteTkeVerticalDiffusion(PhysicsTerm):
             # diffusion, surface fluxes deposited into the bottom layer. The
             # modes differ only in the lowest level the fluxes were formed
             # against (the coupled solve's, or the bulk ones; see __init__).
-            g = 9.80665
             dp_bot = pressure_half[-1] - pressure_half[-2]            # (ncols,), > 0, top-first
-            temp_tend = jnp.zeros_like(temp_tend).at[-1].set(
-                (sfc_fluxes.sensible_heat * g / (c.cpd * dp_bot)).astype(temp_tend.dtype))
-            qv_tend = jnp.zeros_like(qv_tend).at[-1].set(
-                (sfc_fluxes.evaporation * g / dp_bot).astype(qv_tend.dtype))
+            if self._deposit_energy_consistent:
+                # temp_tend holds the dissipation heating of every level (the
+                # column solve returned it in place of the heat diffusion); the
+                # deposit is added to it, with the gravity of the model's mass.
+                temp_tend = temp_tend.at[-1].add(
+                    (sfc_fluxes.sensible_heat * c.grav / (c.cpd * dp_bot)).astype(temp_tend.dtype))
+                qv_tend = jnp.zeros_like(qv_tend).at[-1].set(
+                    (sfc_fluxes.evaporation * c.grav / dp_bot).astype(qv_tend.dtype))
+            else:
+                g = 9.80665
+                temp_tend = jnp.zeros_like(temp_tend).at[-1].set(
+                    (sfc_fluxes.sensible_heat * g / (c.cpd * dp_bot)).astype(temp_tend.dtype))
+                qv_tend = jnp.zeros_like(qv_tend).at[-1].set(
+                    (sfc_fluxes.evaporation * g / dp_bot).astype(qv_tend.dtype))
         elif self._presc_mode == "interior_off":
             # 2026-09-24: the SPCAM tphysac convention for the FORCED-SURFACE
             # mode (#301, couple_surface=False): no host diffusion of T and q at

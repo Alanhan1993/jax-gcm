@@ -263,11 +263,12 @@ def setup_rhs_vectors(
     return rhs
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("skip_variables",))
 def solve_tridiagonal_system(
     matrix_coeffs: jnp.ndarray,
     rhs_vectors: jnp.ndarray,
-    variable_to_matrix: jnp.ndarray
+    variable_to_matrix: jnp.ndarray,
+    skip_variables: tuple = (),
 ) -> jnp.ndarray:
     """Solve the tridiagonal matrix system using Thomas algorithm.
     
@@ -275,6 +276,12 @@ def solve_tridiagonal_system(
         matrix_coeffs: Coefficient matrices [ncol, nlev, 3, nmatrix]
         rhs_vectors: Right-hand side vectors [ncol, nlev, nvar]
         variable_to_matrix: Mapping from variables to matrix types
+        skip_variables: Static tuple of variable indices that are NOT solved;
+            their solution stays zero. Each variable is its own tridiagonal
+            system (they share only the matrices), so leaving one out changes
+            no other variable's solution. Used by the bulk-deposit surface
+            modes, which never use the heat and humidity solutions
+            (:func:`vertical_diffusion_step`, ``skip_heat_moisture``).
         
     Returns:
         Solution vectors [ncol, nlev, nvar]
@@ -285,6 +292,8 @@ def solve_tridiagonal_system(
     
     # Process each variable
     for ivar in range(nvar):
+        if ivar in skip_variables:
+            continue
         matrix_idx = variable_to_matrix[ivar]
         
         # Get matrix coefficients for this variable
@@ -681,7 +690,97 @@ def couple_surface_tiles(state: VDiffState, params: VDiffParameters,
     return sol_t, sol_q, fluxes, land_out
 
 
-@functools.partial(jax.jit, static_argnames=("surface_bulk",))
+def dry_static_energy_over_cp(state: VDiffState) -> jnp.ndarray:
+    """``s/c_pd = T + (φ − φ_s)/c_pd`` [K] (ncol, nlev), CAM's dry static energy.
+
+    CAM5's ``compute_vdiff`` diffuses ``dse = c_p·T + g·z`` with the dry heat
+    capacity (``diffusion_solver.F90`` l.640-658) and recovers ``T`` from it
+    with ``c_p`` alone, so the column's ``c_p·∫T dp/g`` changes by exactly the
+    surface sensible heat flux plus the dissipation heating. ``φ − φ_s`` is the
+    same geopotential above the surface that :func:`heat_variable` uses.
+    """
+    return state.temperature + surface_geopotential_offset(state) / c.cpd
+
+
+def deposit_and_diffuse_heat_moisture(state, params, matrix_system, dt, fluxes, solution):
+    """CAM5's order: the surface fluxes into the lowest layer, then the column solve.
+
+    The fluxes are formed before this call (bulk, on the step-start lowest
+    level) and enter as an explicit source of the lowest layer's right-hand
+    side; the heat and moisture rows keep their zero-flux bottom, so the
+    deposited heat and vapour are mixed upward within the same step. This is
+    CAM5 ``compute_vdiff`` with ``use_SPCAM = .false.`` (the HyCAM host):
+    ``dse(pver) += ztodt·g/Δp·shflx`` and ``q(pver) += ztodt·g/Δp·cflx``
+    before ``vd_lu_decomp`` with ``ksrf = 0`` and ``vd_lu_solve``
+    (``diffusion_solver.F90`` l.640, 653-658, 736, 743, 770-773).
+
+    Where the source enters ECHAM's semi-implicit system. The solver works
+    in ``bb = X_new − tpfac3·X_old`` and solves ``A·bb = tpfac2·X_old + r``
+    with ``A = I − Δt·tpfac1·L``. Substituting ``bb``::
+
+        X_new − X_old = Δt·L(tpfac1·X_new + (1 − tpfac1)·X_old) + r
+
+    because ``tpfac1·tpfac3 = tpfac1 − 1``. So ``r``, added UNSCALED (not
+    times ``tpfac2``) to the bottom row, is an explicit increment of the
+    lowest layer that the time-weighted diffusion then acts on; with
+    ``tpfac1 = 1`` it is exactly CAM5's ``(I − Δt·L)·X_new = X_old + r``.
+    Every row of ``A`` is in flux form (``Δp_k·(A·bb)_k`` telescopes), so
+    ``Σ_k Δp_k·bb_k = tpfac2·Σ_k Δp_k·X_old,k + Δp_K·r`` and
+    ``Σ_k Δp_k·(X_new − X_old)_k = Δp_K·r``: with
+    ``r = Δt·g·F/Δp_K`` the column gains exactly ``Δt·F`` per unit area,
+    whatever the interior coefficients are.
+
+    Heat is CAM's dry static energy (:func:`dry_static_energy_over_cp`), not
+    ECHAM's moist ``s`` of :func:`heat_variable`: then ``F = SHF/c_pd`` puts
+    into the lowest layer exactly the heating ``SHF·g/(c_pd·Δp_K)`` of the
+    deposit-only (SPCAM) convention, and the kinetic energy the momentum
+    solve removed returns as ``zdis/c_pd`` (CAM5's ``dtk`` added to ``dse``,
+    l.594-617), so ``c_pd·∫∂T/∂t dp/g = SHF + dissipation`` exactly. Vapour
+    takes ``F = E``, the grid-mean evaporation.
+
+    Args:
+        state: Atmospheric state at the start of the step.
+        params: Vertical diffusion parameters (``tpfac1..3``).
+        matrix_system: The step's matrices (heat rows ``1``, moisture ``2``).
+        dt: Time step [s].
+        fluxes: Grid-mean ``sensible_heat`` [W/m²] and ``evaporation``
+            [kg/m²/s], each (ncol,).
+        solution: The step's solution ``bb`` (ncol, nlev, nvar); its
+            momentum columns give the dissipation heating.
+
+    Returns:
+        ``(temperature_tendency, qv_tendency, heating_rate)``, each
+        (ncol, nlev); ``heating_rate`` is the dry static energy change per
+        layer [W/m²], dissipation excluded, as :func:`compute_tendencies_from_solution`
+        reports its own.
+
+    """
+    tp2, tp3 = params.tpfac2, params.tpfac3
+    mc = matrix_system.matrix_coeffs
+    dp_bottom = jnp.diff(state.pressure_half, axis=1)[:, -1]
+    increment = dt * c.grav / dp_bottom
+
+    s_old = dry_static_energy_over_cp(state)
+    rhs_s = (tp2 * s_old).at[:, -1].add(increment * fluxes["sensible_heat"] / c.cpd)
+    bb_s = solve_tridiagonal_single(mc[:, :, 0, 1], mc[:, :, 1, 1], mc[:, :, 2, 1], rhs_s)
+    rhs_q = (tp2 * state.qv).at[:, -1].add(increment * fluxes["evaporation"])
+    bb_q = solve_tridiagonal_single(mc[:, :, 0, 2], mc[:, :, 1, 2], mc[:, :, 2, 2], rhs_q)
+
+    # The kinetic energy the momentum solve removed (ECHAM's zdis, the same
+    # expression as compute_tendencies_from_solution), returned with c_pd.
+    bb_u, bb_v = solution[:, :, 0], solution[:, :, 1]
+    tp4 = 1.0 + tp3
+    dissipation = 0.5 * ((tp2 * state.u - bb_u) * (tp4 * state.u + bb_u)
+                         + (tp2 * state.v - bb_v) * (tp4 * state.v + bb_v))
+    s_new = bb_s + tp3 * s_old
+    t_new = state.temperature + (s_new - s_old) + dissipation / c.cpd
+    qv_new = bb_q + tp3 * state.qv
+    heating_rate = (s_new - s_old) / dt * state.air_mass * c.cpd
+    return (t_new - state.temperature) / dt, (qv_new - state.qv) / dt, heating_rate
+
+
+@functools.partial(jax.jit, static_argnames=("surface_bulk", "deposit_source",
+                                             "skip_heat_moisture", "dissipation_heating"))
 def vertical_diffusion_step(
     state: VDiffState,
     params: VDiffParameters,
@@ -690,6 +789,9 @@ def vertical_diffusion_step(
     surface_momentum: tuple = None,
     surface_tiles: SurfaceTiles = None,
     surface_bulk: str = None,
+    deposit_source: bool = False,
+    skip_heat_moisture: bool = False,
+    dissipation_heating: bool = False,
 ) -> tuple:
     """Perform one vertical diffusion time step.
 
@@ -710,6 +812,33 @@ def vertical_diffusion_step(
             (:func:`couple_surface_tiles`) and the column's heat and moisture
             keep the zero-flux bottom; the fluxes are returned for the caller
             to deposit and are NOT in the returned tendencies.
+        deposit_source: Static, only with ``surface_bulk``. ``True``: the bulk
+            heat and moisture fluxes ARE deposited, CAM5's way — an explicit
+            source of the lowest layer before the zero-flux column solve
+            (:func:`deposit_and_diffuse_heat_moisture`) — and the returned
+            temperature and humidity tendencies are deposit plus diffusion
+            (plus the dissipation heating). Every other output is that of
+            ``deposit_source=False``.
+        skip_heat_moisture: Static, only with ``surface_bulk`` and without
+            ``deposit_source``. ``True``: the column's heat and humidity
+            systems are not solved at all and the returned temperature and
+            humidity tendencies and heating rate are exactly zero. This is for
+            a caller that deposits the bulk fluxes itself and discards the
+            column's heat and humidity diffusion (the "deposit_bulk" modes of
+            the term): the two systems are then never part of the traced
+            program, instead of being traced and left for the compiler to
+            remove as unused. Every other output is that of
+            ``skip_heat_moisture=False``: no other variable's system, the bulk
+            fluxes, the land balance and the momentum stress do not read the
+            heat or humidity solution.
+        dissipation_heating: Static, only with ``skip_heat_moisture``.
+            ``True``: the returned temperature tendency is not zero but the
+            heating by the kinetic energy that the momentum mixing of this
+            step removes, ``dissipation / (c_pd dt)`` (CAM5's ``dtk``, which
+            its solver adds to the dry static energy also when the heat
+            diffusion itself is switched off for SPCAM,
+            diffusion_solver.F90:594-617). It needs the momentum solution
+            only. Without it a deposit-only caller loses that energy.
 
     Returns:
         ``(tendencies, surface_fluxes, land)`` — tendencies for all variables,
@@ -718,13 +847,26 @@ def vertical_diffusion_step(
         unless ``surface_tiles.land`` is given).
 
     """
+    if deposit_source and (surface_tiles is None or surface_bulk is None):
+        raise ValueError("deposit_source needs surface_tiles and a surface_bulk mode: "
+                         "the deposited fluxes must be formed without the column solve")
+    if dissipation_heating and not skip_heat_moisture:
+        raise ValueError("dissipation_heating is the temperature tendency of the "
+                         "skip_heat_moisture form; set skip_heat_moisture too")
+    if skip_heat_moisture and (surface_tiles is None or surface_bulk is None or deposit_source):
+        raise ValueError("skip_heat_moisture needs surface_tiles and a surface_bulk mode "
+                         "without deposit_source: only then is the column's heat and "
+                         "humidity solution unused")
     matrix_system = setup_matrix_system(
         state, params, conductances, dt, surface_momentum=surface_momentum,
     )
     solution = solve_tridiagonal_system(
         matrix_system.matrix_coeffs,
         matrix_system.rhs_vectors,
-        matrix_system.variable_to_matrix
+        matrix_system.variable_to_matrix,
+        # variables 2 and 3 are the heat variable and the humidity (rhs layout
+        # of setup_rhs_vectors)
+        skip_variables=(2, 3) if skip_heat_moisture else (),
     )
 
     ncol = state.u.shape[0]
@@ -741,5 +883,29 @@ def vertical_diffusion_step(
         stress_u, stress_v = _momentum_stress(solution, state, params, surface_momentum)
 
     tendencies = compute_tendencies_from_solution(solution, state, params, dt)
+    if deposit_source:
+        t_tend, qv_tend, heating = deposit_and_diffuse_heat_moisture(
+            state, params, matrix_system, dt, fluxes, solution)
+        tendencies = tendencies._replace(
+            temperature_tendency=t_tend, qv_tendency=qv_tend, heating_rate=heating)
+    if skip_heat_moisture:
+        # The heat and humidity systems were not solved, so the tendencies
+        # compute_tendencies_from_solution formed from their (zero) solution
+        # mean nothing; return exact zeros in their place.
+        t_tend = jnp.zeros_like(tendencies.temperature_tendency)
+        if dissipation_heating:
+            # The same expression as in compute_tendencies_from_solution: the
+            # kinetic energy lost per unit mass in this step, from the momentum
+            # solution alone. Over the dry heat capacity, as CAM5's dtk adds it
+            # to the dry static energy.
+            tp2, tp4 = params.tpfac2, 1.0 + params.tpfac3
+            bb_u, bb_v = solution[:, :, 0], solution[:, :, 1]
+            dissipation = 0.5 * ((tp2 * state.u - bb_u) * (tp4 * state.u + bb_u)
+                                 + (tp2 * state.v - bb_v) * (tp4 * state.v + bb_v))
+            t_tend = (dissipation / (c.cpd * dt)).astype(t_tend.dtype)
+        tendencies = tendencies._replace(
+            temperature_tendency=t_tend,
+            qv_tendency=jnp.zeros_like(tendencies.qv_tendency),
+            heating_rate=jnp.zeros_like(tendencies.heating_rate))
     surface_fluxes = VDiffSurfaceFluxes(stress_u=stress_u, stress_v=stress_v, **fluxes)
     return tendencies, surface_fluxes, land

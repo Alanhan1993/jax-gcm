@@ -12,6 +12,7 @@ evaporation regimes and the derivatives.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -651,3 +652,358 @@ class TestBulkSurfaceFluxes:
             vertical_diffusion_step(state, VDiffParameters.default(),
                                     uniform_conductances(state, 6.0), DT,
                                     surface_tiles=tiles, surface_bulk="bulk")
+
+
+def _assert_trees_identical(a, b, skip=()):
+    """Every leaf of two pytrees bit-identical, except the leaves named in ``skip``."""
+    leaves_a = jax.tree_util.tree_leaves_with_path(a)
+    leaves_b = jax.tree_util.tree_leaves_with_path(b)
+    assert [p for p, _ in leaves_a] == [p for p, _ in leaves_b]
+    compared = 0
+    for (path, x), (_, y) in zip(leaves_a, leaves_b):
+        name = jax.tree_util.keystr(path)
+        if any(s in name for s in skip):
+            continue
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y), err_msg=name)
+        compared += 1
+    assert compared > 0
+
+
+class TestDepositBulkDiffuse:
+    """``deposit_source``: CAM5's order, the bulk fluxes deposited, then the column solve.
+
+    The fluxes are those of ``surface_bulk="explicit"`` (the step-start lowest
+    level); they enter the lowest layer as an explicit source before the
+    zero-flux heat and moisture solve (CAM5 ``compute_vdiff`` with
+    ``use_SPCAM=.false.``, ``diffusion_solver.F90`` l.640, 653-658, 736,
+    770-773), and the dissipation heating of the momentum solve is kept.
+    Tolerances: float64 throughout; the budgets sum ~24 layer increments of
+    O(1e-2) K taken as differences of O(300) K values, so round-off reaches
+    ~1e-13 relative per layer, and 1e-9 relative leaves a wide margin while
+    still failing on any O(1e-6) leak (a ``tpfac2`` on the source, a wrong Δp
+    or g, the moist heat capacity would each be 1e-4 to 1e-2).
+    """
+
+    @staticmethod
+    def _column(name):
+        """Return a warm-sea column, or a mixed land/water/ice column with JSBACH factors."""
+        if name == "ocean":
+            return _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0), False
+        state = _land_column(ncol=2, land=0.7, water=0.2, ice=0.1)
+        return _with_factors(state, w=0.6, h=0.7)[0], True
+
+    def _run(self, name, deposit_source):
+        state, has_land = self._column(name)
+        land = _land_inputs(state) if has_land else None
+        params = VDiffParameters.default()
+        tend, diag = vertical_diffusion_column(
+            state, params, DT, land=land, surface_bulk="explicit",
+            deposit_source=deposit_source)
+        return state, tend, diag
+
+    @pytest.mark.parametrize("name", ["ocean", "land"])
+    def test_the_column_receives_exactly_the_surface_fluxes_and_the_dissipation(self, name):
+        """∫q̇ dp/g = E and c_pd·∫Ṫ dp/g = SHF + dissipation, to round-off."""
+        with float64():
+            state, tend, diag = self._run(name, True)
+            dm = np.asarray(state.air_mass)
+            fluxes = diag.surface_fluxes
+            moisture = np.sum(dm * np.asarray(tend.qv_tendency), axis=1)
+            heating = np.sum(dm * c.cpd * np.asarray(tend.temperature_tendency), axis=1)
+            np.testing.assert_allclose(moisture, fluxes.evaporation, rtol=1e-9)
+            np.testing.assert_allclose(
+                heating, fluxes.sensible_heat + diag.kinetic_energy_dissipation, rtol=1e-9)
+            # the dry static energy change alone is the sensible heat flux
+            np.testing.assert_allclose(np.sum(tend.heating_rate, axis=1),
+                                       fluxes.sensible_heat, rtol=1e-9)
+            assert np.all(np.abs(np.asarray(fluxes.sensible_heat)) > 10.0)
+            assert np.all(np.asarray(diag.kinetic_energy_dissipation) > 0.0)
+
+    @pytest.mark.parametrize("name", ["ocean", "land"])
+    def test_everything_but_heat_and_vapour_is_the_deposit_bulk_step(self, name):
+        """Fluxes, land skin, stresses, momentum, qc/qi, TKE and every diagnostic: bit-identical."""
+        with float64():
+            _, t_b, d_b = self._run(name, False)
+            _, t_d, d_d = self._run(name, True)
+            _assert_trees_identical(
+                t_b, t_d, skip=("temperature_tendency", "qv_tendency", "heating_rate"))
+            _assert_trees_identical(d_b, d_d)
+            if name == "land":
+                assert d_d.land_balance is not None
+
+    def test_without_interior_exchange_it_is_the_deposit_plus_dissipation(self):
+        """Zero interior heat/moisture conductance: the lowest layer takes
+        ``SHF·g/(c_pd·Δp)`` and ``E·g/Δp`` (the deposit-only tendencies, with
+        the model's g) plus the dissipation heating, and no other layer moves.
+        """
+        with float64():
+            state = _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0)
+            params = VDiffParameters.default()
+            still = uniform_conductances(state, 0.0)
+            tiles = TestPerTileCoupling()._tiles(state, (0.6, 0.4, 0.0))
+            c_m = jnp.full((2,), 0.02)
+            zero = jnp.zeros(2)
+            tend, fluxes, _ = vertical_diffusion_step(
+                state, params, still, DT, surface_momentum=(c_m, zero, zero),
+                surface_tiles=tiles, surface_bulk="explicit", deposit_source=True)
+            dp = np.asarray(state.pressure_half[:, -1] - state.pressure_half[:, -2])
+            ke = _kinetic_energy_loss(state, tend)
+            assert np.all(ke[:, -1] > 0.0) and np.all(ke[:, :-1] == 0.0)
+            want_t = np.zeros_like(ke)
+            want_t[:, -1] = (np.asarray(fluxes.sensible_heat) * c.grav / (c.cpd * dp)
+                             + ke[:, -1] / (c.cpd * DT))
+            want_q = np.zeros_like(ke)
+            want_q[:, -1] = np.asarray(fluxes.evaporation) * c.grav / dp
+            np.testing.assert_allclose(tend.temperature_tendency, want_t, rtol=1e-9, atol=1e-15)
+            np.testing.assert_allclose(tend.qv_tendency, want_q, rtol=1e-9, atol=1e-18)
+
+    def test_the_fluxes_do_not_see_the_column_and_the_tendencies_differentiate(self):
+        """∂(fluxes)/∂(T, q) above the lowest level is exactly zero; the summed
+        tendencies of the column have finite gradients, and those of the step
+        at given conductances (the deposit and the solve, without the
+        closure's kinks) agree with a central difference.
+        """
+        with float64():
+            base = _with_factors(_land_column(ncol=2, land=0.7, water=0.2, ice=0.1),
+                                 w=0.6, h=0.7)[0]
+            params = VDiffParameters.default()
+
+            def run(t, q):
+                s = base._replace(temperature=t, qv=q)
+                return vertical_diffusion_column(
+                    s, params, DT, land=_land_inputs(s), surface_bulk="explicit",
+                    deposit_source=True)
+
+            def fluxes(t, q):
+                f = run(t, q)[1].surface_fluxes
+                return jnp.sum(f.sensible_heat) + c.alhc * jnp.sum(f.evaporation)
+
+            g_t, g_q = jax.grad(fluxes, argnums=(0, 1))(base.temperature, base.qv)
+            np.testing.assert_array_equal(np.asarray(g_t)[:, :-1], 0.0)
+            np.testing.assert_array_equal(np.asarray(g_q)[:, :-1], 0.0)
+            assert np.all(np.asarray(g_t)[:, -1] < 0.0)
+
+            def tendencies(t, q):
+                tend = run(t, q)[0]
+                return jnp.sum(tend.temperature_tendency) + 1e3 * jnp.sum(tend.qv_tendency)
+
+            g_t, g_q = jax.grad(tendencies, argnums=(0, 1))(base.temperature, base.qv)
+            assert np.all(np.isfinite(np.asarray(g_t))) and np.all(np.isfinite(np.asarray(g_q)))
+
+            ocean = _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0)
+            tiles = TestPerTileCoupling()._tiles(ocean, (0.6, 0.4, 0.0))
+            kk = uniform_conductances(ocean, 6.0)
+            c_m, zero = jnp.full((2,), 0.02), jnp.zeros(2)
+
+            def step(t, q, u):
+                s = ocean._replace(temperature=t, qv=q, u=u)
+                tend, _, _ = vertical_diffusion_step(
+                    s, params, kk, DT, surface_momentum=(c_m, zero, zero),
+                    surface_tiles=tiles, surface_bulk="explicit", deposit_source=True)
+                return tend.temperature_tendency, tend.qv_tendency
+
+            check_gradients(step, (ocean.temperature, ocean.qv, ocean.u), rtol=1e-4)
+
+    def test_the_deposit_is_mixed_upward_within_the_step(self):
+        """A warm, moist surface under a well-mixed layer: the deposit warms and
+        moistens several layers in one step, and the lowest layer less than the
+        deposit alone would, where the deposit-only convention touches only it.
+        """
+        with float64():
+            state, tend, diag = self._run("ocean", True)
+            dp = np.asarray(state.pressure_half[:, -1] - state.pressure_half[:, -2])
+            deposit_t = np.asarray(diag.surface_fluxes.sensible_heat) * c.grav / (c.cpd * dp)
+            deposit_q = np.asarray(diag.surface_fluxes.evaporation) * c.grav / dp
+            dt_prof = np.asarray(tend.temperature_tendency)
+            dq_prof = np.asarray(tend.qv_tendency)
+            assert np.all(deposit_t > 0.0) and np.all(deposit_q > 0.0)
+            assert np.all(dt_prof[:, -1] < deposit_t) and np.all(dq_prof[:, -1] < deposit_q)
+            assert np.all(np.sum(dt_prof[:, :-1] > 0.1 * dt_prof[:, -1:], axis=1) >= 3)
+            assert np.all(np.sum(dq_prof[:, :-1] > 0.1 * dq_prof[:, -1:], axis=1) >= 3)
+
+    def test_the_source_needs_bulk_fluxes(self):
+        state = _make_marine_bl_state(ncol=1, sst_offset=4.0, wind=8.0)
+        tiles = TestPerTileCoupling()._tiles(state, (1.0, 0.0, 0.0))
+        kk = uniform_conductances(state, 6.0)
+        params = VDiffParameters.default()
+        with pytest.raises(ValueError, match="deposit_source"):
+            vertical_diffusion_step(state, params, kk, DT, surface_tiles=tiles,
+                                    deposit_source=True)
+        with pytest.raises(ValueError, match="deposit_source"):
+            vertical_diffusion_step(state, params, kk, DT, surface_bulk="explicit",
+                                    deposit_source=True)
+
+
+class TestDepositBulkDiffuseTerm:
+    """``prescribed_tphysac_mode="deposit_bulk_diffuse"`` on the term."""
+
+    def _outputs(self, mode):
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        term = TteTkeVerticalDiffusion(prescribed_tphysac_mode=mode)
+        return term(*TestTerm()._inputs(TestTerm.COLUMNS))
+
+    def test_only_heat_and_vapour_differ_from_deposit_bulk(self):
+        """Same surface fields, momentum, qc/qi and TKE as ``deposit_bulk``; the
+        heat and vapour are deposited and mixed: the column receives the
+        published fluxes (float32 term), and the layers above the lowest move.
+        """
+        tend_b, out_b = self._outputs("deposit_bulk")
+        tend_d, out_d = self._outputs("deposit_bulk_diffuse")
+        # PhysicsTendency's leaves carry no names, so its fields are compared by name.
+        for field in ("u_wind", "v_wind"):
+            np.testing.assert_array_equal(np.asarray(getattr(tend_b, field)),
+                                          np.asarray(getattr(tend_d, field)), err_msg=field)
+        _assert_trees_identical(tend_b.tracers, tend_d.tracers)
+        _assert_trees_identical(out_b["surface"], out_d["surface"])
+        # The carried vertical-diffusion fields by name: only the same-step
+        # humidity tendency it republishes for the convection may differ.
+        vd_b, vd_d = out_b["vertical_diffusion"], out_d["vertical_diffusion"]
+        names = [f.name for f in dataclasses.fields(vd_b) if f.name != "qv_tendency"]
+        assert len(names) > 10
+        for field in names:
+            _assert_trees_identical(getattr(vd_b, field), getattr(vd_d, field))
+        assert not np.array_equal(np.asarray(vd_b.qv_tendency), np.asarray(vd_d.qv_tendency))
+        # deposit_bulk touches only the lowest layer; the new mode mixes upward
+        assert np.all(np.asarray(tend_b.temperature)[:-1] == 0.0)
+        assert np.any(np.asarray(tend_d.temperature)[:-1] != 0.0)
+        assert np.any(np.asarray(tend_d.specific_humidity)[:-1] != 0.0)
+
+    def test_the_mode_is_validated(self):
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        with pytest.raises(ValueError, match="couple_surface"):
+            TteTkeVerticalDiffusion(prescribed_tphysac_mode="deposit_bulk_diffuse",
+                                    couple_surface=False)
+        with pytest.raises(ValueError, match="takes no"):
+            TteTkeVerticalDiffusion(prescribed_tphysac_mode="deposit_bulk_diffuse",
+                                    prescribed_tphysac="some_file.nc")
+        term = TteTkeVerticalDiffusion(prescribed_tphysac_mode="deposit_bulk_diffuse")
+        assert term._surface_bulk == "explicit" and term._deposit_source
+        assert not TteTkeVerticalDiffusion(prescribed_tphysac_mode="deposit_bulk")._deposit_source
+
+
+class TestSkipUnusedHeatMoistureSolve:
+    """The bulk-deposit modes never use the column's heat and humidity solution,
+    so by default the two systems are not built (``skip_heat_moisture``). Leaving
+    them out must change nothing that is used.
+    """
+
+    @pytest.mark.parametrize("mode", ["deposit_bulk", "deposit_bulk_implicit"])
+    def test_the_term_output_is_identical_with_and_without_the_two_solves(self, mode):
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        inputs = TestTerm()._inputs(TestTerm.COLUMNS)
+        skipped = TteTkeVerticalDiffusion(prescribed_tphysac_mode=mode)
+        solved = TteTkeVerticalDiffusion(prescribed_tphysac_mode=mode,
+                                         skip_unused_heat_moisture_solve=False)
+        assert skipped._skip_heat_moisture and not solved._skip_heat_moisture
+        tend_s, out_s = skipped(*inputs)
+        tend_f, out_f = solved(*inputs)
+        # PhysicsTendency's leaves carry no names, so its fields are compared by name.
+        for field in ("u_wind", "v_wind", "temperature", "specific_humidity"):
+            np.testing.assert_array_equal(np.asarray(getattr(tend_s, field)),
+                                          np.asarray(getattr(tend_f, field)), err_msg=field)
+        _assert_trees_identical(tend_s.tracers, tend_f.tracers)
+        _assert_trees_identical(out_s["surface"], out_f["surface"])
+        vd_s, vd_f = out_s["vertical_diffusion"], out_f["vertical_diffusion"]
+        for field in dataclasses.fields(vd_s):
+            _assert_trees_identical(getattr(vd_s, field.name), getattr(vd_f, field.name))
+
+    def test_the_step_returns_zero_heat_and_humidity_tendencies(self):
+        """At the step level the skipped systems give exact zeros, and every other
+        output is that of the full solve.
+        """
+        state = _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0)
+        tiles = TestPerTileCoupling()._tiles(state, (1.0, 0.0, 0.0))
+        kk = uniform_conductances(state, 6.0)
+        params = VDiffParameters.default()
+        zero = jnp.zeros(2)
+        c_m = jnp.full(2, 1.5e-3 * 8.0)
+        kw = dict(surface_momentum=(c_m, zero, zero), surface_tiles=tiles,
+                  surface_bulk="explicit")
+        full = vertical_diffusion_step(state, params, kk, DT, **kw)
+        skip = vertical_diffusion_step(state, params, kk, DT, skip_heat_moisture=True, **kw)
+        for name in ("temperature_tendency", "qv_tendency", "heating_rate"):
+            assert np.all(np.asarray(getattr(skip[0], name)) == 0.0), name
+            assert np.any(np.asarray(getattr(full[0], name)) != 0.0), name
+        zeroed = dict(temperature_tendency=skip[0].temperature_tendency,
+                      qv_tendency=skip[0].qv_tendency, heating_rate=skip[0].heating_rate)
+        _assert_trees_identical(full[0]._replace(**zeroed), skip[0])
+        _assert_trees_identical(full[1], skip[1])
+        assert full[2] is None and skip[2] is None      # an ocean column: no land balance
+
+    def test_the_skip_needs_bulk_fluxes_without_the_source(self):
+        state = _make_marine_bl_state(ncol=1, sst_offset=4.0, wind=8.0)
+        tiles = TestPerTileCoupling()._tiles(state, (1.0, 0.0, 0.0))
+        kk = uniform_conductances(state, 6.0)
+        params = VDiffParameters.default()
+        with pytest.raises(ValueError, match="skip_heat_moisture"):
+            vertical_diffusion_step(state, params, kk, DT, surface_tiles=tiles,
+                                    skip_heat_moisture=True)
+        with pytest.raises(ValueError, match="skip_heat_moisture"):
+            vertical_diffusion_step(state, params, kk, DT, surface_tiles=tiles,
+                                    surface_bulk="explicit", deposit_source=True,
+                                    skip_heat_moisture=True)
+
+
+class TestDepositEnergyConsistent:
+    """``deposit_energy_consistent=True``: the bulk deposit keeps the heating by
+    the kinetic energy the momentum mixing removes and uses the gravity of the
+    model's mass, so the column receives the surface fluxes plus that heating.
+    """
+
+    def _pair(self, mode="deposit_bulk"):
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        inputs = TestTerm()._inputs(TestTerm.COLUMNS)
+        plain = TteTkeVerticalDiffusion(prescribed_tphysac_mode=mode)(*inputs)
+        fixed = TteTkeVerticalDiffusion(prescribed_tphysac_mode=mode,
+                                        deposit_energy_consistent=True)(*inputs)
+        return inputs, plain, fixed
+
+    @pytest.mark.parametrize("mode", ["deposit_bulk", "deposit_bulk_implicit"])
+    def test_only_temperature_and_the_lowest_humidity_change(self, mode):
+        _, (tend_p, out_p), (tend_f, out_f) = self._pair(mode)
+        for field in ("u_wind", "v_wind"):
+            np.testing.assert_array_equal(np.asarray(getattr(tend_p, field)),
+                                          np.asarray(getattr(tend_f, field)), err_msg=field)
+        _assert_trees_identical(tend_p.tracers, tend_f.tracers)
+        _assert_trees_identical(out_p["surface"], out_f["surface"])
+        t_p, t_f = np.asarray(tend_p.temperature), np.asarray(tend_f.temperature)
+        q_p, q_f = np.asarray(tend_p.specific_humidity), np.asarray(tend_f.specific_humidity)
+        # the plain deposit touches only the lowest layer; the heating is added above it too
+        assert np.all(t_p[:-1] == 0.0) and np.any(t_f[:-1] != 0.0)
+        # humidity: the same deposit, but for the gravity of the model's mass
+        assert np.all(q_f[:-1] == 0.0)
+        np.testing.assert_allclose(q_f[-1], q_p[-1] * c.grav / 9.80665, rtol=2e-6)
+
+    def test_the_heating_is_the_kinetic_energy_the_momentum_mixing_removes(self):
+        """Layer by layer, c_pd dT/dt plus the change of kinetic energy of the step
+        is zero: the heating returns exactly the kinetic energy the momentum
+        solve takes out (float64, relative tolerance 1e-10 of the largest term).
+        """
+        with float64():
+            state = _make_marine_bl_state(ncol=2, sst_offset=4.0, wind=8.0)
+            tiles = TestPerTileCoupling()._tiles(state, (1.0, 0.0, 0.0))
+            kk = uniform_conductances(state, 6.0)
+            params = VDiffParameters.default()
+            zero = jnp.zeros(2)
+            c_m = jnp.full(2, 1.5e-3 * 8.0)
+            tend, _, _ = vertical_diffusion_step(
+                state, params, kk, DT, surface_momentum=(c_m, zero, zero), surface_tiles=tiles,
+                surface_bulk="explicit", skip_heat_moisture=True, dissipation_heating=True)
+            u_new = np.asarray(state.u + DT * tend.u_tendency)
+            v_new = np.asarray(state.v + DT * tend.v_tendency)
+            ke_change = 0.5 * (u_new ** 2 + v_new ** 2 - np.asarray(state.u) ** 2 - np.asarray(state.v) ** 2)
+            heat = c.cpd * DT * np.asarray(tend.temperature_tendency)
+            assert np.max(np.abs(ke_change)) > 1e-3                  # the momentum did mix
+            np.testing.assert_allclose(heat, -ke_change, rtol=0, atol=1e-10 * np.max(np.abs(ke_change)))
+            # the column as a whole loses kinetic energy (surface drag and mixing), so it is heated
+            assert np.all(np.sum(heat * np.asarray(state.air_mass), axis=1) > 0.0)
+            assert np.all(np.asarray(tend.qv_tendency) == 0.0)
+
+    def test_it_is_refused_where_it_has_no_meaning(self):
+        from .vertical_diffusion import TteTkeVerticalDiffusion
+        for kw in (dict(prescribed_tphysac_mode="flux"),
+                   dict(prescribed_tphysac_mode="deposit_own"),
+                   dict(prescribed_tphysac_mode="deposit_bulk_diffuse"),
+                   dict(prescribed_tphysac_mode="deposit_bulk", skip_unused_heat_moisture_solve=False)):
+            with pytest.raises(ValueError, match="deposit_energy_consistent"):
+                TteTkeVerticalDiffusion(deposit_energy_consistent=True, **kw)

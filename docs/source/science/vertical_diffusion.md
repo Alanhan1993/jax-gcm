@@ -112,6 +112,38 @@ fixed 1000 m mixing-length scale), not this one.
 - ``jcm/physics/vertical_diffusion/tracer_diffusion.py`` —
   ``TracerVerticalDiffusion``, ``diffuse_tracers_implicit``.
 
+## CAM5 order of surface fluxes and column diffusion
+
+``prescribed_tphysac_mode="deposit_bulk_diffuse"`` of ``TteTkeVerticalDiffusion``
+runs the heat and moisture of the column in CAM5's order. The sensible heat and
+vapour fluxes are the explicit bulk fluxes on the step-start lowest level
+(``couple_surface_tiles`` with ``surface_bulk="explicit"``, the form of a flux
+coupler such as CESM's ``shr_flux_atmOcn``), and the land skin balance is solved
+against that same level. The fluxes are then an explicit source of the lowest
+layer, added to the right-hand side before the zero-flux heat and moisture
+solve, so the deposit is mixed upward within the step. This is CAM5
+``diffusion_solver.F90::compute_vdiff`` with ``use_SPCAM = .false.``: ``dse``
+and ``q`` receive ``ztodt·g/Δp·shflx`` and ``ztodt·g/Δp·cflx`` in the lowest
+layer, then ``vd_lu_decomp`` with ``ksrf = 0`` and ``vd_lu_solve``.
+
+`science` — the source enters ECHAM's semi-implicit system
+``(I − Δt·tpfac1·L)·bb = tpfac2·X_old + r`` unscaled, which is
+``X_new − X_old = Δt·L(tpfac1·X_new + (1 − tpfac1)·X_old) + r``, an explicit
+increment that the time-weighted diffusion acts on (CAM5 is ``tpfac1 = 1``).
+Because every row is in flux form the column gains exactly ``Δt·F``. Heat is
+CAM's dry static energy ``c_pd·T + φ`` with the dry heat capacity, so the
+lowest layer receives exactly the ``SHF·g/(c_pd·Δp)`` of the deposit-only
+convention and ``c_pd·∫∂T/∂t dp/g = SHF +`` the kinetic-energy dissipation of
+the momentum solve, which is kept as CAM5's ``dtk`` is.
+
+`differentiability` — the fluxes depend on the lowest level and the surface
+only, never on the interior diffusivities or the tridiagonal elimination,
+while the deposited heat and vapour are still mixed by the column solve.
+
+**Code pointers.** ``matrix_solver.py::deposit_and_diffuse_heat_moisture``,
+``dry_static_energy_over_cp``; ``vertical_diffusion_step(deposit_source=True)``;
+``vertical_diffusion_column(deposit_source=True)``.
+
 ## Closure
 
 **What we do.** ``closure.py`` is ``vdiff.f90``'s closure of every interior
