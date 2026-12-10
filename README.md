@@ -1,5 +1,26 @@
 # JAX-GCM (JCM)
 
+> **About this branch (`bulk-surface-flux-deposit`).** This is not the JCM release. It is a working branch
+> from the online training of the ResCu convection and cloud networks inside JCM, shared to show one finding:
+> the multi-day gradient grows by several orders of magnitude through the coupled (implicit) surface heat and
+> moisture fluxes of the TTE-TKE vertical diffusion, and is far smaller (4-day window: median 1.6e5 against
+> 7e10) when the fluxes come from a bulk formula on the lowest level and are deposited there.
+>
+> - **Read first:** [`experiments/rescu_online_training/SURFACE_FLUX_NOTES.md`](experiments/rescu_online_training/SURFACE_FLUX_NOTES.md)
+>   (what was changed, the gradient tests, the forward runs, what is untested).
+> - **The change alone:**
+>   [compare with `multiday-gradient-fixes`](https://github.com/Alanhan1993/jax-gcm/compare/multiday-gradient-fixes...bulk-surface-flux-deposit).
+>   The code is in `jcm/physics/vertical_diffusion/tte_tke/` (`matrix_solver.py`, `vertical_diffusion.py`,
+>   tests in `land_coupling_test.py`).
+> - **Earlier notes on the gradient:** [`experiments/rescu_online_training/GRADIENT_NOTES.md`](experiments/rescu_online_training/GRADIENT_NOTES.md).
+> - **Base:** upstream `dev` at `5138e4c2` (5 November 2026, version 3.1.0), plus the branch
+>   `multiday-gradient-fixes` (the ResCu port and the gradient changes). Upstream `dev` has moved on by 266
+>   commits since (7 December 2026, still version 3.1.0) and has changed the same two diffusion files, so the
+>   branch does not merge into the current `dev` without conflicts.
+> - **Not a pull request.** The new modes are options of `TteTkeVerticalDiffusion(prescribed_tphysac_mode=...)`,
+>   which belongs to the ResCu port and is not in upstream. They are off by default and change nothing for a
+>   run that does not select them.
+
 [![Docs](https://readthedocs.org/projects/jax-gcm/badge/?version=latest)](https://jax-gcm.readthedocs.io/en/latest/)
 [![Tests](https://github.com/climate-analytics-lab/jax-gcm/actions/workflows/run_test.yaml/badge.svg?branch=dev)](https://github.com/climate-analytics-lab/jax-gcm/actions/workflows/run_test.yaml)
 [![Lint](https://github.com/climate-analytics-lab/jax-gcm/actions/workflows/run_linter.yaml/badge.svg?branch=dev)](https://github.com/climate-analytics-lab/jax-gcm/actions/workflows/run_linter.yaml)
